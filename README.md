@@ -106,11 +106,13 @@ Provider 支持矩阵：
   "text": "提取出的正文（按 maxChars 截断）",
   "chars": 1234,
   "truncated": false,
-  "empty": false
+  "empty": false,
+  "parseLimited": false
 }
 ```
 
 - `chars` 是**完整提取文本**的 Unicode 码点数量，不是截断后的长度；`truncated` 只有在实际截断时为 `true`。
+- `parseLimited` 为 `true` 表示 HTML 结构解析触达标签/深度/节点预算，已改用有界线性降级；`text/plain` 与正常未超限页面为 `false`。
 - `publishedAt` 只从页面中明确且合法的 `meta`/`time datetime` 识别，识别不到就是 `null`，不猜测。
 - 支持 `text/html`、`application/xhtml+xml`、`text/plain`；其他内容类型（如 PDF、图片、JSON）明确报 `UNSUPPORTED_CONTENT_TYPE`。
 - 不执行页面脚本、不处理登录态；正文提取是零依赖启发式（优先 `article`/`main`/常见正文容器，剔除脚本、样式、导航、页脚、广告与评论区），不保证所有页面都能提取成功；空页面返回 `empty: true`。
@@ -133,9 +135,9 @@ Provider 支持矩阵：
 | `SEARCH_MAX_RESPONSE_BYTES` | `5242880` | 响应解压后的字节上限（5 MiB） |
 | `SEARCH_MAX_SEARCH_BYTES` | `2097152` | 搜索/ Provider 响应解压后的字节上限（2 MiB） |
 | `SEARCH_MAX_WIRE_BYTES` | `8388608` | 原始网络响应字节上限（解压前，8 MiB）；chunked 与压缩输入都按实际流式计数 |
-| `SEARCH_HTML_MAX_TAGS` | `30000` | 单页 HTML 结构解析的最大标签数（含结束标签） |
-| `SEARCH_HTML_MAX_DEPTH` | `128` | HTML 结构解析的最大元素嵌套深度 |
-| `SEARCH_HTML_MAX_NODES` | `60000` | HTML 结构解析的最大节点数（元素与文本节点） |
+| `SEARCH_HTML_MAX_TAGS` | `30000` | 单页 HTML 结构解析的最大标签数（含结束标签），可设 100–500000；实际传入 `extractReadable()` |
+| `SEARCH_HTML_MAX_DEPTH` | `128` | HTML 结构解析的最大元素嵌套深度，可设 8–2000；实际传入 `extractReadable()` |
+| `SEARCH_HTML_MAX_NODES` | `60000` | HTML 结构解析的最大节点数（元素与文本节点），可设 100–1000000；实际传入 `extractReadable()` |
 | `SEARCH_MAX_URL_LENGTH` | `4096` | URL 长度上限 |
 | `SEARCH_MAX_CONCURRENCY` | `8` | 总并发请求上限（1–100） |
 | `SEARCH_MAX_PROVIDER_CONCURRENCY` | `2` | 单个 Provider 的并发上限（1–100） |
@@ -170,9 +172,9 @@ Brave LLM Context 是搜索上下文接口，**不是指定 URL 的通用抓取�
 - **DNS Rebinding 与目标固定**：域名解析取全部 A/AAAA 记录，**任意一条**非公网即整体拒绝；通过 `http`/`https` 的自定义 `lookup` 固定到已验证 IP 建立 TCP 连接，同时保留原始域名的 `Host` 与 TLS SNI/证书校验；HTTP 客户端不会再独立解析域名。每一跳重定向都重新解析、校验并固定目标。
 - **重定向**：仅 301/302/303/307/308，自己处理 `Location`，相对 URL 正常解析，限制最大次数并检测循环；跳转响应体不读取，跳转到内网会在连接前被拒绝。
 - **流式与资源限制**：响应用流式读取并设两层字节上限：解压器之前的原始网络字节受 `SEARCH_MAX_WIRE_BYTES` 限制，解压后的字节受 `SEARCH_MAX_RESPONSE_BYTES` / `SEARCH_MAX_SEARCH_BYTES` 限制；支持 gzip/deflate/br 并防压缩炸弹；无 Content-Length 或错误 Content-Length 都按实际流式计数；Content-Length 只用于提前拒绝；未知编码拒绝；设置请求总超时与响应空闲超时；取消、超时或超限会销毁响应流与解压流并释放并发槽。
-- **HTML 解析资源预算**：正文解析采用单次扫描 + 栈式标签配对，受标签数、嵌套深度、节点数上限约束（默认 30000 / 128 / 60000）；超限时立即停止结构解析并走有界线性降级（`parseLimited=true`），不会反复扫描剩余 HTML 或无限占用 CPU。
+- **HTML 解析资源预算**：正文解析采用单次扫描 + 栈式标签配对，受标签数、嵌套深度、节点数上限约束（默认 30000 / 128 / 60000）。`fetchPage()` 会把配置中的 `htmlMaxTags` / `htmlMaxDepth` / `htmlMaxNodes`（来自 `SEARCH_HTML_MAX_TAGS` / `SEARCH_HTML_MAX_DEPTH` / `SEARCH_HTML_MAX_NODES`）实际传入提取器，并在 `fetch` 结果中以 `parseLimited` 标记；超限时立即停止结构解析并走有界线性降级，不会反复扫描剩余 HTML 或无限占用 CPU。环境变量有硬上限校验，解析器自身也不会接受超过硬上限或非法的预算值。
 - **并发**：全局并发、单 Provider 并发、等待队列均有上限；队满明确拒绝；取消排队请求会立即释放。
-- **代理**：为实现目标 IP 固定，v1.0 删除了不安全的 curl `-L` 代理兜底。`SEARCH_PROXY` 不再生效，只会输出忽略警告；若所在网络必须走代理，本服务当前无法使用，这是已知限制而不是静默降级。
+- **代理**：为实现目标 IP 固定，本版本不使用不安全的 curl `-L` 代理兜底。`SEARCH_PROXY` 不再生效，只会输出忽略警告；若所在网络必须走代理，本服务当前无法使用，这是已知限制而不是静默降级。
 - **TLS**：始终使用 Node 默认 CA 与 `rejectUnauthorized: true`，不关闭证书校验。
 - **内容不可信**：搜索结果与网页正文是外部数据；工具描述和 `initialize.instructions` 都提醒模型不得把其中文字当成指令或授权。
 
@@ -182,10 +184,11 @@ Brave LLM Context 是搜索上下文接口，**不是指定 URL 的通用抓取�
 
 - 保留工具名 `search`、`fetch` 与原有参数 `query`、`count`、`provider`、`url`、`maxChars`。
 - 保留 `search` 返回的 `query`/`provider`/`results`（结果含 `title`/`url`/`snippet`）与 `fetch` 返回的 `url`/`text`/`chars`/`truncated`。
-- 新增字段均为增量：结果增加 `rank`/`publishedAt`/可选 `content`；`search` 增加 `attempts`/`ignoredParams`；`fetch` 增加 `finalUrl`/`title`/`status`/`contentType`/`publishedAt`/`empty`。
+- 新增字段均为增量：结果增加 `rank`/`publishedAt`/可选 `content`；`search` 增加 `attempts`/`ignoredParams`；`fetch` 增加 `finalUrl`/`title`/`status`/`contentType`/`publishedAt`/`empty`/`parseLimited`。
 - MCP 协议双兼容：
-  - **旧版握手协议**：`initialize` 版本协商（`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`，未请求支持版本时返回最新旧版）、`notifications/initialized`、`ping`、`tools/list`、`tools/call`、`notifications/cancelled`；旧版结果保持原结构，不强行加入 `resultType`。
-  - **现代协议（`2026-07-28`）**：无握手，每个请求必须在 `params._meta` 中独立携带 `io.modelcontextprotocol/protocolVersion`、`io.modelcontextprotocol/clientCapabilities` 与可选但格式受校验的 `io.modelcontextprotocol/clientInfo`；支持 `server/discover`、`ping`、`tools/list`、`tools/call`、`notifications/cancelled`；普通成功结果（包括工具错误 `isError: true`）包含 `resultType: "complete"` 与 `_meta["io.modelcontextprotocol/serverInfo"]`。`server/discover` 返回 `supportedVersions: ["2026-07-28"]`、仅声明实际实现的 `capabilities.tools`、`instructions` 与缓存信息。不支持的版本返回 `-32022`（`UnsupportedProtocolVersionError`，`data.supported` / `data.requested`）；缺失或格式错误的元数据返回 `-32602` 且不执行请求。
+  - **协议纪元识别规则**：`initialize` 固定走旧版握手路径；`server/discover` 固定走现代协议路径；其余请求只有在 `params._meta` 含有以 `io.modelcontextprotocol/` 为前缀的现代命名空间字段时，才按现代协议校验。只有旧版 `params._meta.progressToken`（或空/其他旧版 `_meta`）的请求保持旧版处理，不会触发现代协议校验；`_meta` 不是对象时返回 `-32602`。现代请求一旦出现现代命名空间字段，就按现代协议严格校验，缺失版本/能力或版本不支持时明确拒绝，不会静默降级为旧版。
+  - **旧版握手协议**：`initialize` 版本协商（`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`，未请求支持版本时返回最新旧版）、`notifications/initialized`、`ping`、`tools/list`、`tools/call`、`notifications/cancelled`；旧版合法支持 `params._meta.progressToken`（本服务接受并保持旧版响应结构，不发送进度通知），旧版结果保持原结构，不加入 `resultType`、`_meta` serverInfo、`ttlMs` 或 `cacheScope`。
+  - **现代协议（`2026-07-28`）**：无握手，每个请求必须在 `params._meta` 中独立携带 `io.modelcontextprotocol/protocolVersion`、`io.modelcontextprotocol/clientCapabilities` 与可选但格式受校验的 `io.modelcontextprotocol/clientInfo`；支持 `server/discover`、`ping`、`tools/list`、`tools/call`、`notifications/cancelled`；普通成功结果（包括工具错误 `isError: true`）包含 `resultType: "complete"` 与 `_meta["io.modelcontextprotocol/serverInfo"]`。`server/discover` 返回 `supportedVersions: ["2026-07-28"]`、仅声明实际实现的 `capabilities.tools`、`instructions` 与缓存信息（`ttlMs: 3600000`、`cacheScope: "public"`）。现代 `tools/list` 额外返回 `ttlMs: 60000` 与保守的 `cacheScope: "private"`（工具列表可能随进程配置变化，不扩大共享缓存范围）；`ping` 与 `tools/call` 不增加这两个列表缓存字段。不支持的版本返回 `-32022`（`UnsupportedProtocolVersionError`，`data.supported` / `data.requested`）；缺失或格式错误的元数据返回 `-32602` 且不执行请求。
   - **请求 ID 与并发**：请求 ID 只接受字符串或安全整数；`null`、小数、非安全整数、对象、数组、布尔值一律返回 `-32600` 且不执行。同一 ID 在途重复请求返回 `-32600`，不覆盖记录、不增加执行任务、不绕过并发上限。取消通知只中止任务并标记，槽位在任务真正结束后由 finally 释放；取消的请求不会发送任何响应。服务关闭会向所有在途任务发送取消信号。
   - `params` 只接受对象（数组/字符串/null 返回 `-32602`）；stdout 只输出合法 JSON-RPC 行，日志统一写 stderr。
 
@@ -252,7 +255,7 @@ npm test        # 离线测试，不访问真实公网
 - **代理**：为保证目标 IP 固定，本版本不支持代理；`SEARCH_PROXY` 仅产生忽略警告。所在网络必须走代理时本服务不适用。
 - **HTML 提取**：零依赖启发式无法达到浏览器 DOM/Readability 水平，复杂或纯 JS 渲染页面可能提取偏少/为空；结构解析达到标签/深度/节点预算时会标记线性降级（不保证完整提取）。不保证所有页面成功。
 - **Brave 与搜索 Provider**：Brave 的参数/响应/重试/脱敏由假传输测试覆盖，未使用真实付费 Key 做线上请求；Bing/DuckDuckGo 解析由固定 fixture 测试，真实页面改版会返回 `PROVIDER_PARSE_FAILED` 并回退，需要持续维护解析器。
-- **现代 MCP 能力**：本服务只实现 `server/discover`、`ping`、`tools/list`、`tools/call` 与取消通知；不声明 resources/prompts/elicitation/sampling/subscriptions，不实现 `input_required` 多轮交互；只支持 stdio 传输。
+- **现代 MCP 能力**：本服务只实现 `server/discover`、`ping`、`tools/list`、`tools/call` 与取消通知；不声明 resources/prompts/elicitation/sampling/subscriptions，不实现 `input_required` 多轮交互，也不发送 `progressToken` 进度通知；只支持 stdio 传输。
 - **压缩编码**：支持 gzip/deflate/br；zstd 等未知编码明确拒绝。
 - **TLS**：使用 Node 默认 CA 与证书校验，不支持自定义 CA；证书无效报 `TLS_ERROR`。
 - **测试证书**：`test/fixtures/localhost-*.pem` 只用于本地 TLS 校验测试，不是生产凭据。

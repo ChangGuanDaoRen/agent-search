@@ -13,8 +13,8 @@
 - `BRAVE_API_KEY` 只能从环境变量读取：不写进源码、README 示例真值、测试 fixture、日志或错误信息；错误/日志中的令牌形态必须脱敏。
 - 不记录 API Key；不把密钥写进配置文件或提交历史。
 - 改动必须有回归测试：全部测试不得访问真实公网，使用本地 HTTP/HTTPS、fixture、可控 DNS 与可注入传输；测试使用临时目录，不碰真实用户数据。
-- HTML 结构解析必须保持单次扫描 + 栈式配对与资源预算（`SEARCH_HTML_MAX_TAGS` / `SEARCH_HTML_MAX_DEPTH` / `SEARCH_HTML_MAX_NODES`），预算超限走有界线性降级，禁止退回到反复扫描剩余 HTML 的实现。
-- MCP 必须保持双兼容：旧版 `initialize` 握手与 2026-07-28 逐请求 `_meta` 协议同时可用；请求 ID 只允许字符串或安全整数，重复在途 ID 拒绝覆盖，取消后在任务真正结束前不释放槽位。
+- HTML 结构解析必须保持单次扫描 + 栈式配对与资源预算（`SEARCH_HTML_MAX_TAGS` / `SEARCH_HTML_MAX_DEPTH` / `SEARCH_HTML_MAX_NODES`）；`fetchPage()` 必须把三个配置实际传入 `extractReadable()`，并在结果中返回 `parseLimited`；预算超限走有界线性降级，禁止退回到反复扫描剩余 HTML 的实现；配置范围上限与解析器硬上限不能被外部配置绕过。
+- MCP 必须保持双兼容：旧版 `initialize` 握手与 2026-07-28 逐请求 `_meta` 协议同时可用；`initialize` 固定旧版、`server/discover` 固定现代，其余请求只有 `params._meta` 含 `io.modelcontextprotocol/` 命名空间字段才走现代协议，旧版 `_meta.progressToken` 不得被误判为现代协议；现代 `tools/list` 返回 `ttlMs` 与 `cacheScope`（保守用 `private`），旧版不增加现代字段。请求 ID 只允许字符串或安全整数，重复在途 ID 拒绝覆盖，取消后在任务真正结束前不释放槽位。
 - 测试用自签名证书（`test/fixtures/localhost-*.pem`）只用于本地 TLS 校验测试，不是生产凭据。
 - 改动完成后运行 `npm run check` 与 `npm test`；Node >= 22 的兼容性由 CI 矩阵覆盖（22/24/26，Windows/Linux/macOS）。
 

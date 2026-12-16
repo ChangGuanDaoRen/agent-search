@@ -501,8 +501,8 @@ test('现代协议：server/discover 返回完整发现结果与 serverInfo，�
   assert.equal(result._meta['io.modelcontextprotocol/serverInfo'].name, 'search');
   assert.equal(result._meta['io.modelcontextprotocol/serverInfo'].version, SERVER_VERSION);
   assert.match(result.instructions, /不可信外部内容/);
-  assert.equal(result.ttlMs > 0, true);
-  assert.equal(typeof result.cacheScope, 'string');
+  assert.equal(Number.isInteger(result.ttlMs) && result.ttlMs > 0, true);
+  assert.equal(result.cacheScope, 'public');
   assert.equal('resources' in result.capabilities, false);
 });
 
@@ -524,11 +524,15 @@ test('现代协议：版本逐请求校验，不支持版本返回 -32022 与 su
   assert.equal(calls, 0, '不支持版本的请求不得执行工具');
 
   const malformed = [
-    [3, { name: 'search', arguments: { query: 'x' }, _meta: {} }],
+    // 含现代命名空间但缺少版本字段：按现代协议拒绝，不能降级为旧版执行
+    [3, { name: 'search', arguments: { query: 'x' }, _meta: { 'io.modelcontextprotocol/clientCapabilities': {} } }],
     [4, { name: 'search', arguments: { query: 'x' }, _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' } }],
     [5, { name: 'search', arguments: { query: 'x' }, _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': [] } }],
     [6, { name: 'search', arguments: { query: 'x' }, _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {}, 'io.modelcontextprotocol/clientInfo': { name: 'x' } } }],
     [7, { name: 'search', arguments: { query: 'x' }, _meta: [] }],
+    // 伪造/拼写错误的现代命名空间字段仍归现代协议，不能绕过版本必需校验
+    [9, { name: 'search', arguments: { query: 'x' }, _meta: { 'io.modelcontextprotocol/other': true } }],
+    [15, { name: 'search', arguments: { query: 'x' }, _meta: { 'io.modelcontextprotocol/protocolVersion': '1900-01-01', 'io.modelcontextprotocol/clientCapabilities': [] } }],
   ];
   for (const [id, params] of malformed) {
     send({ jsonrpc: '2.0', id, method: 'tools/call', params });
@@ -556,12 +560,18 @@ test('现代协议：tools/list/ping/tools/call 结果包含 resultType=complete
   assert.equal(list.resultType, 'complete');
   assert.deepEqual(list.tools, tools);
   assert.equal(list._meta['io.modelcontextprotocol/serverInfo'].name, 'search');
+  assert.equal(Number.isInteger(list.ttlMs), true);
+  assert.ok(list.ttlMs > 0);
+  assert.equal(['public', 'private'].includes(list.cacheScope), true);
+  assert.equal(list.cacheScope, 'private');
 
   send({ jsonrpc: '2.0', id: 11, method: 'ping', params: modernParams() });
   await waitFor(() => sent.some((m) => m.id === 11));
   const ping = sent.find((m) => m.id === 11).result;
   assert.equal(ping.resultType, 'complete');
   assert.equal(ping._meta['io.modelcontextprotocol/serverInfo'].version, SERVER_VERSION);
+  assert.equal('ttlMs' in ping, false);
+  assert.equal('cacheScope' in ping, false);
 
   send({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: modernParams({ name: 'search', arguments: { query: 'x' } }) });
   await waitFor(() => sent.some((m) => m.id === 12));
@@ -569,6 +579,8 @@ test('现代协议：tools/list/ping/tools/call 结果包含 resultType=complete
   assert.equal(ok.resultType, 'complete');
   assert.deepEqual(JSON.parse(ok.content[0].text), { ok: true, echo: { query: 'x' } });
   assert.ok(ok._meta['io.modelcontextprotocol/serverInfo']);
+  assert.equal('ttlMs' in ok, false);
+  assert.equal('cacheScope' in ok, false);
 
   send({ jsonrpc: '2.0', id: 13, method: 'tools/call', params: modernParams({ name: 'fetch', arguments: { url: 'bad' } }) });
   await waitFor(() => sent.some((m) => m.id === 13));
@@ -577,6 +589,8 @@ test('现代协议：tools/list/ping/tools/call 结果包含 resultType=complete
   assert.equal(failed.resultType, 'complete');
   assert.match(failed.content[0].text, /FETCH_BAD_URL/);
   assert.ok(failed._meta['io.modelcontextprotocol/serverInfo']);
+  assert.equal('ttlMs' in failed, false);
+  assert.equal('cacheScope' in failed, false);
 
   send({ jsonrpc: '2.0', id: 14, method: 'tools/call', params: modernParams({ name: 'fetch', arguments: 'bad' }) });
   await waitFor(() => sent.some((m) => m.id === 14));
@@ -652,6 +666,9 @@ test('真实 stdio 子进程：现代协议 discover/list/ping/工具失败/版�
     assert.equal(list.result.resultType, 'complete');
     assert.deepEqual(list.result.tools.map((t) => t.name).sort(), ['fetch', 'search']);
     assert.equal(list.result._meta['io.modelcontextprotocol/serverInfo'].name, 'search');
+    assert.equal(Number.isInteger(list.result.ttlMs), true);
+    assert.ok(list.result.ttlMs > 0);
+    assert.equal(list.result.cacheScope, 'private');
 
     const ping = await rawRequest({ jsonrpc: '2.0', id: 102, method: 'ping', params: modernParams() });
     assert.equal(ping.result.resultType, 'complete');
@@ -676,6 +693,17 @@ test('真实 stdio 子进程：现代协议 discover/list/ping/工具失败/版�
     assert.equal('resultType' in legacyInit.result, false);
     const legacyList = await rawRequest({ jsonrpc: '2.0', id: 107, method: 'tools/list' });
     assert.equal('resultType' in legacyList.result, false);
+    const legacyProgressList = await rawRequest({
+      jsonrpc: '2.0', id: 108, method: 'tools/list', params: { _meta: { progressToken: 'stdio-progress' } },
+    });
+    assert.equal('resultType' in legacyProgressList.result, false);
+    assert.equal('ttlMs' in legacyProgressList.result, false);
+    assert.equal('cacheScope' in legacyProgressList.result, false);
+    const missingVersion = await rawRequest({
+      jsonrpc: '2.0', id: 109, method: 'tools/list',
+      params: { _meta: { 'io.modelcontextprotocol/clientCapabilities': {} } },
+    });
+    assert.equal(missingVersion.error.code, -32602);
 
     // stdout 只能出现合法 JSON-RPC
     for (const line of messages) {
@@ -690,4 +718,94 @@ test('真实 stdio 子进程：现代协议 discover/list/ping/工具失败/版�
     rl.close();
     try { child.kill(); } catch { /* 已退出 */ }
   }
+});
+
+/* -------------------- P1：旧版 _meta.progressToken 兼容与纪元识别 -------------------- */
+
+test('旧版 _meta.progressToken：initialize/tools/list/tools/call 均保持旧版路径，不触发现代协议字段', async () => {
+  const calls = [];
+  const { sent, send } = makeProtocol({
+    callTool: async (name, args) => { calls.push({ name, args }); return { ok: true, echo: args }; },
+  });
+
+  send({
+    jsonrpc: '2.0', id: 1, method: 'initialize',
+    params: { protocolVersion: '2025-11-25', _meta: { progressToken: 'init-token' } },
+  });
+  await waitFor(() => sent.some((m) => m.id === 1));
+  const init = sent.find((m) => m.id === 1).result;
+  assert.equal(init.protocolVersion, '2025-11-25');
+  assert.equal('resultType' in init, false);
+  assert.equal('_meta' in init, false);
+
+  send({
+    jsonrpc: '2.0', id: 2, method: 'tools/list',
+    params: { _meta: { progressToken: 'list-token' } },
+  });
+  await waitFor(() => sent.some((m) => m.id === 2));
+  const list = sent.find((m) => m.id === 2).result;
+  assert.deepEqual(list.tools, []);
+  assert.equal('resultType' in list, false);
+  assert.equal('_meta' in list, false);
+  assert.equal('ttlMs' in list, false);
+  assert.equal('cacheScope' in list, false);
+
+  send({
+    jsonrpc: '2.0', id: 3, method: 'tools/call',
+    params: {
+      name: 'search',
+      arguments: { query: 'legacy-progress' },
+      _meta: { progressToken: 123 },
+    },
+  });
+  await waitFor(() => sent.some((m) => m.id === 3));
+  const call = sent.find((m) => m.id === 3).result;
+  assert.equal('resultType' in call, false);
+  assert.equal('_meta' in call, false);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].name, 'search');
+  assert.equal(calls[0].args.query, 'legacy-progress');
+
+  // initialize 固定走旧版，即使带现代命名空间字段也不改变其旧版握手路径
+  send({
+    jsonrpc: '2.0', id: 4, method: 'initialize',
+    params: {
+      protocolVersion: '2025-06-18',
+      _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' },
+    },
+  });
+  await waitFor(() => sent.some((m) => m.id === 4));
+  const forcedLegacy = sent.find((m) => m.id === 4).result;
+  assert.equal(forcedLegacy.protocolVersion, '2025-06-18');
+  assert.equal('resultType' in forcedLegacy, false);
+});
+
+test('现代协议：缺少版本/能力字段、畸形 _meta 与未知现代命名空间字段均拒绝且不执行', async () => {
+  let calls = 0;
+  const { sent, send } = makeProtocol({
+    callTool: async () => { calls += 1; return { ok: true }; },
+  });
+  send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'search', arguments: { query: 'x' }, _meta: { progressToken: 'only-legacy' } } });
+  await waitFor(() => sent.some((m) => m.id === 1));
+  assert.ok(sent.find((m) => m.id === 1).result, '只有 progressToken 的 _meta 应按旧版执行');
+  assert.equal(calls, 1);
+
+  const malformed = [
+    [2, { name: 'search', arguments: { query: 'x' }, _meta: { 'io.modelcontextprotocol/clientCapabilities': {} } }],
+    [3, { name: 'search', arguments: { query: 'x' }, _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' } }],
+    [4, { name: 'search', arguments: { query: 'x' }, _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': 'bad' } }],
+    [5, { name: 'search', arguments: { query: 'x' }, _meta: { 'io.modelcontextprotocol/unknown': 'field' } }],
+    [6, { name: 'search', arguments: { query: 'x' }, _meta: [] }],
+    [7, { name: 'search', arguments: { query: 'x' }, _meta: null }],
+    [8, { name: 'search', arguments: { query: 'x' }, _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {}, 'io.modelcontextprotocol/clientInfo': { name: 'only-name' } } }],
+  ];
+  for (const [id, params] of malformed) {
+    send({ jsonrpc: '2.0', id, method: 'tools/call', params });
+    await waitFor(() => sent.some((m) => m.id === id));
+    assert.equal(sent.find((m) => m.id === id).error.code, -32602, String(id));
+  }
+  send({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'search', arguments: { query: 'x' }, _meta: { 'io.modelcontextprotocol/protocolVersion': '1900-01-01', 'io.modelcontextprotocol/clientCapabilities': {} } } });
+  await waitFor(() => sent.some((m) => m.id === 9));
+  assert.equal(sent.find((m) => m.id === 9).error.code, -32022);
+  assert.equal(calls, 1, '畸形/不支持版本的现代请求都不得降级执行');
 });

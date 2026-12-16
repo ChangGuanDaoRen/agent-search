@@ -14,6 +14,20 @@ export const DEFAULT_HTML_PARSE_LIMITS = Object.freeze({
   maxNodes: 60000,
 });
 
+// 与 config.mjs 的环境变量范围一致：外部配置可以收紧或在此范围内调整，但不能突破硬上限。
+export const MAX_HTML_PARSE_LIMITS = Object.freeze({
+  maxTags: 500000,
+  maxDepth: 2000,
+  maxNodes: 1000000,
+});
+
+function resolveHtmlLimit(value, fallback, hardMax) {
+  if (value === undefined || value === null) return fallback;
+  const number = Number(value);
+  if (!Number.isSafeInteger(number) || number < 1) return fallback;
+  return Math.min(number, hardMax);
+}
+
 const VOID_TAGS = new Set([
   'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
   'param', 'source', 'track', 'wbr',
@@ -60,9 +74,9 @@ function findTagEnd(source, start) {
  */
 export function parseHtmlTree(html, options = {}) {
   const limits = {
-    maxTags: options.maxTags ?? DEFAULT_HTML_PARSE_LIMITS.maxTags,
-    maxDepth: options.maxDepth ?? DEFAULT_HTML_PARSE_LIMITS.maxDepth,
-    maxNodes: options.maxNodes ?? DEFAULT_HTML_PARSE_LIMITS.maxNodes,
+    maxTags: resolveHtmlLimit(options.maxTags, DEFAULT_HTML_PARSE_LIMITS.maxTags, MAX_HTML_PARSE_LIMITS.maxTags),
+    maxDepth: resolveHtmlLimit(options.maxDepth, DEFAULT_HTML_PARSE_LIMITS.maxDepth, MAX_HTML_PARSE_LIMITS.maxDepth),
+    maxNodes: resolveHtmlLimit(options.maxNodes, DEFAULT_HTML_PARSE_LIMITS.maxNodes, MAX_HTML_PARSE_LIMITS.maxNodes),
   };
   const source = String(html ?? '');
   const stats = {
@@ -388,7 +402,10 @@ function degradedText(source) {
  */
 export function extractReadable(html, options = {}) {
   const source = String(html ?? '');
-  const parsed = parseHtmlTree(source, options.limits ?? {});
+  const limits = options.limits && typeof options.limits === 'object' && !Array.isArray(options.limits)
+    ? options.limits
+    : options;
+  const parsed = parseHtmlTree(source, limits);
   const { title, publishedAt } = collectMetadata(parsed.root);
   if (parsed.stats.limitsExceeded) {
     const text = degradedText(source);
@@ -428,6 +445,7 @@ export async function fetchPage(rawUrl, {
   let text = '';
   let publishedAt = null;
   let empty = false;
+  let parseLimited = false;
   if (type === 'text/plain') {
     text = decoded.replace(/\r\n?/g, '\n').trim();
     empty = text === '';
@@ -443,6 +461,7 @@ export async function fetchPage(rawUrl, {
     text = extracted.text;
     publishedAt = extracted.publishedAt;
     empty = extracted.empty;
+    parseLimited = extracted.parseLimited;
   }
   const truncatedInfo = truncateByCodePoints(text, maxChars);
   return {
@@ -456,5 +475,6 @@ export async function fetchPage(rawUrl, {
     chars: truncatedInfo.chars,
     truncated: truncatedInfo.truncated,
     empty,
+    parseLimited,
   };
 }

@@ -49,6 +49,9 @@ test('配置：默认值、环境变量覆盖与非法值拒绝', () => {
     { SEARCH_HTML_MAX_TAGS: '10' },
     { SEARCH_HTML_MAX_DEPTH: '2' },
     { SEARCH_HTML_MAX_NODES: '10' },
+    { SEARCH_HTML_MAX_TAGS: '500001' },
+    { SEARCH_HTML_MAX_DEPTH: '2001' },
+    { SEARCH_HTML_MAX_NODES: '1000001' },
     { SEARCH_BRAVE_CONTEXT_THRESHOLD_MODE: 'invalid' },
   ]) {
     assert.throws(() => loadConfig(env), (error) => error instanceof ConfigError, JSON.stringify(env));

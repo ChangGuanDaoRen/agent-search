@@ -5,6 +5,7 @@ import { decodeHtmlEntities, truncateByCodePoints, stripTags } from '../src/cont
 import { extractReadable, fetchPage, parseHtmlTree, DEFAULT_HTML_PARSE_LIMITS } from '../src/content/extract.mjs';
 import { decodeBuffer } from '../src/network/body.mjs';
 import { fixture, testConfig, startHttpServer, localTransport } from '../scripts/test-helpers.mjs';
+import { DEFAULTS } from '../src/config.mjs';
 
 test('HTML 实体：十进制/十六进制/非 BMP 与常见命名实体正确解码，且不二次解码', () => {
   assert.equal(decodeHtmlEntities('&amp; &lt; &gt; &quot; &apos; &nbsp;'), '& < > " \' \u00a0');
@@ -95,6 +96,7 @@ test('fetchPage：保留兼容字段并新增 finalUrl/title/status/contentType/
   assert.equal(full.title, '示例文章 & 标题');
   assert.equal(full.publishedAt, '2026-05-01T08:30:00.000Z');
   assert.equal(full.truncated, false);
+  assert.equal(full.parseLimited, false);
   assert.equal(full.chars, [...full.text].length);
   assert.ok(full.chars > 60);
 
@@ -130,11 +132,13 @@ test('fetchPage：真实本地 HTTP 重定向、text/plain、空页面与非 HTM
 
   const plain = await fetchPage(`${base}/plain`, { transport, config });
   assert.equal(plain.contentType, 'text/plain');
+  assert.equal(plain.parseLimited, false);
   assert.equal(plain.title, '');
   assert.equal(plain.text, '第一行\n第二行');
 
   const empty = await fetchPage(`${base}/empty`, { transport, config });
   assert.equal(empty.text, '');
+  assert.equal(empty.parseLimited, false);
   assert.equal(empty.chars, 0);
   assert.equal(empty.truncated, false);
   assert.equal(empty.empty, true);
@@ -194,4 +198,105 @@ test('畸形嵌套与缺失结束标签：有稳定降级结果，不抛异常�
   const normal = extractReadable(fixture('article.html'));
   assert.equal(normal.parseLimited, false);
   assert.equal(DEFAULT_HTML_PARSE_LIMITS.maxDepth >= 64, true);
+});
+
+test('HTML 预算默认生效：fetchPage 默认深度预算触发 parseLimited，正常文章不受影响', async () => {
+  const transportFor = (html) => ({
+    async request(url) {
+      return {
+        statusCode: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+        contentType: 'text/html; charset=utf-8',
+        body: Buffer.from(html, 'utf8'),
+        finalUrl: url,
+      };
+    },
+  });
+  assert.equal(DEFAULT_HTML_PARSE_LIMITS.maxTags, DEFAULTS.htmlMaxTags);
+  assert.equal(DEFAULT_HTML_PARSE_LIMITS.maxDepth, DEFAULTS.htmlMaxDepth);
+  assert.equal(DEFAULT_HTML_PARSE_LIMITS.maxNodes, DEFAULTS.htmlMaxNodes);
+
+  const deep = '<div>'.repeat(140) + '深层正文' + '</div>'.repeat(140);
+  const limited = await fetchPage('https://example.com/deep', {
+    transport: transportFor(deep),
+    config: testConfig(),
+    maxChars: 40000,
+  });
+  assert.equal(limited.parseLimited, true);
+  assert.match(limited.text, /深层正文/);
+
+  const normal = await fetchPage('https://example.com/article', {
+    transport: transportFor(fixture('article.html')),
+    config: testConfig(),
+    maxChars: 40000,
+  });
+  assert.equal(normal.parseLimited, false);
+  assert.equal(normal.title, '示例文章 & 标题');
+  assert.match(normal.text, /第一段中文内容/);
+});
+
+test('HTML 预算环境变量：SEARCH_HTML_MAX_TAGS / MAX_DEPTH / MAX_NODES 实际传入解析器并生效', async () => {
+  const transportFor = (html) => ({
+    async request(url) {
+      return {
+        statusCode: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+        contentType: 'text/html; charset=utf-8',
+        body: Buffer.from(html, 'utf8'),
+        finalUrl: url,
+      };
+    },
+  });
+
+  // 标签数覆盖：60 个 <p> 共 120 个标签，超过自定义上限 100；默认上限不会触发
+  const manyTags = '<p>标签条目</p>'.repeat(60);
+  const tagsLimited = await fetchPage('https://example.com/tags', {
+    transport: transportFor(manyTags),
+    config: testConfig({ SEARCH_HTML_MAX_TAGS: '100' }),
+  });
+  assert.equal(tagsLimited.parseLimited, true);
+  assert.match(tagsLimited.text, /标签条目/);
+  const tagsNormal = await fetchPage('https://example.com/tags-default', {
+    transport: transportFor(manyTags),
+    config: testConfig(),
+  });
+  assert.equal(tagsNormal.parseLimited, false);
+
+  // 深度覆盖：12 层嵌套超过自定义上限 8；默认 128 不触发
+  const deepHtml = '<div>'.repeat(12) + '深度覆盖' + '</div>'.repeat(12);
+  const depthLimited = await fetchPage('https://example.com/depth', {
+    transport: transportFor(deepHtml),
+    config: testConfig({ SEARCH_HTML_MAX_DEPTH: '8' }),
+  });
+  assert.equal(depthLimited.parseLimited, true);
+  assert.match(depthLimited.text, /深度覆盖/);
+  const depthNormal = await fetchPage('https://example.com/depth-default', {
+    transport: transportFor(deepHtml),
+    config: testConfig(),
+  });
+  assert.equal(depthNormal.parseLimited, false);
+
+  // 节点数覆盖：120 个元素/文本节点超过自定义上限 100；标签数默认 30000、深度默认 128 不触发
+  const manyNodes = '<p>节点条目</p>'.repeat(60);
+  const nodesLimited = await fetchPage('https://example.com/nodes', {
+    transport: transportFor(manyNodes),
+    config: testConfig({ SEARCH_HTML_MAX_NODES: '100' }),
+  });
+  assert.equal(nodesLimited.parseLimited, true);
+  assert.match(nodesLimited.text, /节点条目/);
+
+  // 正常文章在自定义但足够的预算下仍返回完整提取结果
+  const article = await fetchPage('https://example.com/article', {
+    transport: transportFor(fixture('article.html')),
+    config: testConfig({ SEARCH_HTML_MAX_TAGS: '500', SEARCH_HTML_MAX_DEPTH: '32', SEARCH_HTML_MAX_NODES: '800' }),
+  });
+  assert.equal(article.parseLimited, false);
+  assert.equal(article.title, '示例文章 & 标题');
+  assert.equal(article.publishedAt, '2026-05-01T08:30:00.000Z');
+  assert.match(article.text, /第一段中文内容/);
+
+  // 外部配置不能突破配置允许的硬上限
+  assert.throws(() => testConfig({ SEARCH_HTML_MAX_TAGS: '500001' }), /SEARCH_HTML_MAX_TAGS/);
+  assert.throws(() => testConfig({ SEARCH_HTML_MAX_DEPTH: '2001' }), /SEARCH_HTML_MAX_DEPTH/);
+  assert.throws(() => testConfig({ SEARCH_HTML_MAX_NODES: '1000001' }), /SEARCH_HTML_MAX_NODES/);
 });
