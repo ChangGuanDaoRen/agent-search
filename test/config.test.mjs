@@ -1,0 +1,57 @@
+// 配置解析：环境变量校验、代理警告、Brave Key 不进入序列化输出。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { loadConfig, ConfigError, SERVER_VERSION } from '../src/config.mjs';
+
+test('配置：默认值、环境变量覆盖与非法值拒绝', () => {
+  const def = loadConfig({});
+  assert.equal(SERVER_VERSION, '1.0.0');
+  assert.equal(def.requestTimeoutMs, 12000);
+  assert.equal(def.maxRedirects, 5);
+  assert.equal(def.braveEnabled, false);
+  assert.equal(def.braveApiKey, '');
+  assert.deepEqual(def.warnings, []);
+
+  const cfg = loadConfig({
+    SEARCH_TIMEOUT_MS: '3000',
+    SEARCH_MAX_REDIRECTS: '3',
+    SEARCH_MAX_CONCURRENCY: '4',
+    SEARCH_MAX_PROVIDER_CONCURRENCY: '1',
+    SEARCH_MAX_QUEUE: '0',
+    SEARCH_MAX_URL_LENGTH: '1024',
+  });
+  assert.equal(cfg.requestTimeoutMs, 3000);
+  assert.equal(cfg.maxRedirects, 3);
+  assert.equal(cfg.maxConcurrentRequests, 4);
+  assert.equal(cfg.maxProviderConcurrent, 1);
+  assert.equal(cfg.maxQueueSize, 0);
+  assert.equal(cfg.maxUrlLength, 1024);
+
+  for (const env of [
+    { SEARCH_TIMEOUT_MS: 'abc' },
+    { SEARCH_TIMEOUT_MS: '10' },
+    { SEARCH_MAX_REDIRECTS: '-1' },
+    { SEARCH_MAX_CONCURRENCY: '0' },
+    { SEARCH_MAX_RESPONSE_BYTES: '100' },
+    { SEARCH_BRAVE_CONTEXT_THRESHOLD_MODE: 'invalid' },
+  ]) {
+    assert.throws(() => loadConfig(env), (error) => error instanceof ConfigError, JSON.stringify(env));
+  }
+});
+
+test('配置：SEARCH_PROXY 只产生忽略警告；BRAVE_API_KEY 不被 JSON 序列化带出', () => {
+  const key = 'fake-brave-key-1234567890';
+  const cfg = loadConfig({ SEARCH_PROXY: 'http://user:secret-proxy-pass@127.0.0.1:7890', BRAVE_API_KEY: key });
+  assert.equal(cfg.warnings.length, 1);
+  assert.match(cfg.warnings[0], /SEARCH_PROXY 已忽略/);
+  assert.equal(JSON.stringify(cfg).includes('secret-proxy-pass'), false);
+  assert.equal(cfg.proxy, '');
+  assert.equal(cfg.braveEnabled, true);
+  assert.equal(cfg.braveApiKey, key);
+  assert.equal(JSON.stringify(cfg).includes(key), false);
+  assert.equal(Object.keys(cfg).includes('braveApiKey'), false);
+
+  const noKey = loadConfig({ BRAVE_API_KEY: '   ' });
+  assert.equal(noKey.braveEnabled, false);
+  assert.equal(noKey.braveApiKey, '');
+});
