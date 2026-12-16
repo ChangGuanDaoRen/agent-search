@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AppError } from '../src/errors.mjs';
-import { testConfig, fixture } from './helpers.mjs';
+import { testConfig, fixture } from '../scripts/test-helpers.mjs';
 import { normalizeResultUrl, normalizeSearchResults } from '../src/search/normalize.mjs';
 import { createBingProvider, parseBingHtml } from '../src/search/providers/bing.mjs';
 import { createDdgProvider } from '../src/search/providers/ddg.mjs';

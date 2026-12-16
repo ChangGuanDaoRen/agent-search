@@ -7,7 +7,7 @@ import { readResponseBody } from '../src/network/body.mjs';
 import { AppError } from '../src/errors.mjs';
 import {
   testConfig, startHttpServer, startHttpsServer, localTransport, waitFor,
-} from './helpers.mjs';
+} from '../scripts/test-helpers.mjs';
 
 async function makeFixtureServer() {
   const timers = new Set();
@@ -291,6 +291,17 @@ test('传输层：配置的并发上限生效，过载明确拒绝', async (t) =
   await first;
   const ok = await transport.request(`${base}/ok`, { timeoutMs: 3000 });
   assert.equal(ok.statusCode, 200);
+});
+
+test('连接失败：端口拒绝连接报 NETWORK_ERROR，不挂起', async () => {
+  const temporary = await startHttpServer((req, res) => res.end('x'));
+  const deadPort = temporary.port;
+  await temporary.close();
+  const transport = localTransport(testConfig());
+  await assert.rejects(
+    () => transport.request(`http://public.invalid:${deadPort}/`, { timeoutMs: 2000 }),
+    (error) => error.code === 'NETWORK_ERROR',
+  );
 });
 
 test('HTTPS：自签名证书校验失败报 TLS_ERROR，不关闭证书验证', async (t) => {

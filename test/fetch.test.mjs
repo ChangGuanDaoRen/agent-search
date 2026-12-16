@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { decodeHtmlEntities, truncateByCodePoints, stripTags } from '../src/content/html.mjs';
 import { extractReadable, fetchPage } from '../src/content/extract.mjs';
 import { decodeBuffer } from '../src/network/body.mjs';
-import { fixture, testConfig, startHttpServer, localTransport } from './helpers.mjs';
+import { fixture, testConfig, startHttpServer, localTransport } from '../scripts/test-helpers.mjs';
 
 test('HTML 实体：十进制/十六进制/非 BMP 与常见命名实体正确解码，且不二次解码', () => {
   assert.equal(decodeHtmlEntities('&amp; &lt; &gt; &quot; &apos; &nbsp;'), '& < > " \' \u00a0');

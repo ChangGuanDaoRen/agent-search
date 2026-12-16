@@ -8,7 +8,7 @@ import { loadConfig } from '../src/config.mjs';
 import { createTransport } from '../src/network/transport.mjs';
 
 export const HERE = path.dirname(fileURLToPath(import.meta.url));
-export const FIXTURES = path.join(HERE, 'fixtures');
+export const FIXTURES = path.join(HERE, '..', 'test', 'fixtures');
 
 export function fixture(name) {
   return fs.readFileSync(path.join(FIXTURES, name), 'utf8');

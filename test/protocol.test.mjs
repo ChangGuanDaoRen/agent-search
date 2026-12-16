@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AppError } from '../src/errors.mjs';
 import { createApp, createMcpProtocol, SUPPORTED_PROTOCOL_VERSIONS } from '../server.mjs';
-import { testConfig, waitFor } from './helpers.mjs';
+import { testConfig, waitFor } from '../scripts/test-helpers.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SERVER = path.join(HERE, '..', 'server.mjs');

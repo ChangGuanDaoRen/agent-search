@@ -6,7 +6,7 @@ import {
   resolvePublicTarget, assertPublicUrl,
 } from '../src/network/policy.mjs';
 import { AppError } from '../src/errors.mjs';
-import { testConfig, startHttpServer, localTransport } from './helpers.mjs';
+import { testConfig, startHttpServer, localTransport } from '../scripts/test-helpers.mjs';
 
 test('IPv4 地址分类：回环/私网/共享/链路本地/文档/保留/组播全部拒绝，公网放行', () => {
   for (const address of [
