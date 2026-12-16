@@ -5,12 +5,20 @@ import { createDdgProvider } from './providers/ddg.mjs';
 import { createDdgLiteProvider } from './providers/ddg-lite.mjs';
 import { createBraveProvider } from './providers/brave.mjs';
 
-export const FREE_PROVIDER_IDS = ['bing', 'ddg', 'ddg-lite'];
 export const FRESHNESS_VALUES = ['day', 'week', 'month', 'year'];
 const COUNTRY_RE = /^[A-Za-z]{2}$/;
 const LANG_RE = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
+const SEARCH_PARAM_KEYS = new Set(['query', 'count', 'provider', 'country', 'searchLang', 'freshness']);
 
 export function validateSearchOptions(args = {}, config) {
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+    throw new AppError('INVALID_ARGUMENTS', 'search 参数必须是对象');
+  }
+  for (const key of Object.keys(args)) {
+    if (!SEARCH_PARAM_KEYS.has(key)) {
+      throw new AppError('SEARCH_UNKNOWN_PARAM', `未知参数：${key}`);
+    }
+  }
   const query = typeof args.query === 'string' ? args.query.trim() : '';
   if (query === '') throw new AppError('SEARCH_NO_QUERY', 'query 不能为空');
   if (query.length > config.maxQueryLength) {

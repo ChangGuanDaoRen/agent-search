@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { decodeHtmlEntities, truncateByCodePoints, stripTags } from '../src/content/html.mjs';
-import { extractReadable, fetchPage } from '../src/content/extract.mjs';
+import { extractReadable, fetchPage, parseHtmlTree, DEFAULT_HTML_PARSE_LIMITS } from '../src/content/extract.mjs';
 import { decodeBuffer } from '../src/network/body.mjs';
 import { fixture, testConfig, startHttpServer, localTransport } from '../scripts/test-helpers.mjs';
 
@@ -143,4 +143,55 @@ test('fetchPage：真实本地 HTTP 重定向、text/plain、空页面与非 HTM
     () => fetchPage(`${base}/pdf`, { transport, config }),
     (error) => error.code === 'UNSUPPORTED_CONTENT_TYPE',
   );
+});
+
+test('HTML 解析预算：大量嵌套 div 在深度上限处停止，extractReadable 走确定性线性降级', () => {
+  const deep = '<div>'.repeat(500) + '深处的正文' + '</div>'.repeat(500);
+  const parsed = parseHtmlTree(deep, { maxDepth: 32, maxTags: 2000, maxNodes: 2000 });
+  assert.equal(parsed.stats.limitsExceeded, true);
+  assert.equal(parsed.stats.limitReason, 'maxDepth');
+  assert.ok(parsed.stats.maxDepth <= 32);
+  assert.ok(parsed.stats.tags <= 33);
+  assert.ok(parsed.stats.nodes <= 32);
+  const first = extractReadable(deep, { limits: { maxDepth: 32, maxTags: 2000, maxNodes: 2000 } });
+  const second = extractReadable(deep, { limits: { maxDepth: 32, maxTags: 2000, maxNodes: 2000 } });
+  assert.equal(first.parseLimited, true);
+  assert.deepEqual(first, second, '预算超限时降级结果必须确定');
+  assert.match(first.text, /深处的正文/);
+});
+
+test('HTML 解析预算：大量重复正文容器与缺失结束标签都受标签/节点上限控制', () => {
+  const repeated = '<div class="content"><p>条目</p></div>'.repeat(1000);
+  const parsedRepeated = parseHtmlTree(repeated, { maxTags: 300, maxDepth: 64, maxNodes: 1000 });
+  assert.equal(parsedRepeated.stats.limitsExceeded, true);
+  assert.equal(parsedRepeated.stats.limitReason, 'maxTags');
+  assert.ok(parsedRepeated.stats.tags <= 301);
+  assert.ok(parsedRepeated.stats.nodes <= 1001);
+  const outRepeated = extractReadable(repeated, { limits: { maxTags: 300, maxDepth: 64, maxNodes: 1000 } });
+  assert.equal(outRepeated.parseLimited, true);
+  assert.ok(outRepeated.text.includes('条目'));
+
+  const missing = '<div><section><p>未闭合正文'.repeat(200);
+  const parsedMissing = parseHtmlTree(missing, { maxTags: 1000, maxDepth: 20, maxNodes: 2000 });
+  assert.equal(parsedMissing.stats.limitsExceeded, true);
+  assert.equal(parsedMissing.stats.limitReason, 'maxDepth');
+  assert.ok(parsedMissing.stats.stoppedAt !== null);
+  const outMissing = extractReadable(missing, { limits: { maxTags: 1000, maxDepth: 20, maxNodes: 2000 } });
+  assert.equal(outMissing.parseLimited, true);
+  assert.equal(typeof outMissing.text, 'string');
+});
+
+test('畸形嵌套与缺失结束标签：有稳定降级结果，不抛异常也不无限扫描', () => {
+  const malformed = '<article><div><p>甲</div><p>乙</article><main><p>丙';
+  const parsed = parseHtmlTree(malformed);
+  assert.equal(parsed.stats.limitsExceeded, false);
+  assert.equal(parsed.stats.stoppedAt, null);
+  const out = extractReadable(malformed);
+  assert.equal(out.parseLimited, false);
+  assert.match(out.text, /甲/);
+  assert.match(out.text, /乙/);
+  assert.match(out.text, /丙/);
+  const normal = extractReadable(fixture('article.html'));
+  assert.equal(normal.parseLimited, false);
+  assert.equal(DEFAULT_HTML_PARSE_LIMITS.maxDepth >= 64, true);
 });

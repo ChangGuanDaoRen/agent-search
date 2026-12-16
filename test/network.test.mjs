@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
+import crypto from 'node:crypto';
 import { createLimiter, createTransport } from '../src/network/transport.mjs';
 import { readResponseBody } from '../src/network/body.mjs';
 import { AppError } from '../src/errors.mjs';
@@ -34,6 +35,23 @@ async function makeFixtureServer() {
     if (url.pathname === '/huge') {
       res.writeHead(200, { 'content-type': 'text/html' });
       res.end('A'.repeat(5000));
+      return;
+    }
+    if (url.pathname === '/wire-chunked') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      for (let i = 0; i < 40; i += 1) res.write('X'.repeat(100));
+      res.end();
+      return;
+    }
+    if (url.pathname === '/gzip-wire-big') {
+      const raw = crypto.randomBytes(6000);
+      res.writeHead(200, { 'content-type': 'text/html', 'content-encoding': 'gzip' });
+      res.end(zlib.gzipSync(raw));
+      return;
+    }
+    if (url.pathname === '/declared-wire-big') {
+      res.writeHead(200, { 'content-type': 'text/html', 'content-length': '999999' });
+      res.end('small');
       return;
     }
     if (url.pathname === '/plain') {
@@ -181,6 +199,87 @@ test('压缩响应：gzip/deflate/br 正确解码；压缩炸弹按解压后字�
     () => transport.request(`${base}/unsupported-encoding`),
     (error) => error.code === 'UNSUPPORTED_ENCODING',
   );
+});
+
+test('原始响应字节上限：未压缩/chunked/gzip 原始输入/声明 Content-Length 超限都拒绝，解压后超限仍报 RESPONSE_TOO_LARGE', async (t) => {
+  const fixture = await makeFixtureServer();
+  t.after(() => fixture.close());
+  const transport = localTransport(testConfig());
+  const base = `http://public.invalid:${fixture.port}`;
+
+  await assert.rejects(
+    () => transport.request(`${base}/wire-chunked`, { maxBytes: 100000, maxWireBytes: 500 }),
+    (error) => error.code === 'RESPONSE_WIRE_TOO_LARGE',
+  );
+  await assert.rejects(
+    () => transport.request(`${base}/gzip-wire-big`, { maxBytes: 100000, maxWireBytes: 500 }),
+    (error) => error.code === 'RESPONSE_WIRE_TOO_LARGE',
+  );
+  await assert.rejects(
+    () => transport.request(`${base}/declared-wire-big`, { maxBytes: 100000, maxWireBytes: 1000 }),
+    (error) => error.code === 'RESPONSE_WIRE_TOO_LARGE',
+  );
+  await assert.rejects(
+    () => transport.request(`${base}/gzip-bomb`, { maxBytes: 1024, maxWireBytes: 1024 * 1024 }),
+    (error) => error.code === 'RESPONSE_TOO_LARGE',
+  );
+  // 解压后未超限时，gzip 正常通过（原始字节上限不能误伤正常压缩响应）
+  const ok = await transport.request(`${base}/gzip`, { maxBytes: 4096, maxWireBytes: 4096 });
+  assert.match(ok.body.toString('utf8'), /压缩正文/);
+});
+
+test('原始字节超限后服务器端连接被及时关闭', async () => {
+  let closed = false;
+  const timers = new Set();
+  const service = await startHttpServer((req, res) => {
+    if (req.url === '/stream') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      req.on('close', () => { closed = true; });
+      const timer = setInterval(() => {
+        if (res.destroyed) { clearInterval(timer); timers.delete(timer); return; }
+        res.write('Y'.repeat(200));
+      }, 10);
+      timers.add(timer);
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  try {
+    const transport = localTransport(testConfig());
+    await assert.rejects(
+      () => transport.request(`http://public.invalid:${service.port}/stream`, { maxBytes: 100000, maxWireBytes: 600 }),
+      (error) => error.code === 'RESPONSE_WIRE_TOO_LARGE',
+    );
+    assert.equal(await waitFor(() => closed, 1000), true, '客户端超限后应关闭服务器连接');
+  } finally {
+    for (const timer of timers) clearInterval(timer);
+    await service.close();
+  }
+});
+
+test('超时与取消后并发槽释放，后续请求可继续使用同一传输层', async (t) => {
+  const fixture = await makeFixtureServer();
+  t.after(() => fixture.close());
+  const config = testConfig();
+  const limiter = createLimiter({ maxTotal: 1, maxPerKey: 1, maxQueue: 0 });
+  const transport = createTransport({
+    config,
+    limiter,
+    resolveTarget: async () => ({ address: '127.0.0.1', family: 4 }),
+  });
+  const base = `http://public.invalid:${fixture.port}`;
+  await assert.rejects(
+    () => transport.request(`${base}/hang`, { timeoutMs: 50 }),
+    (error) => error.code === 'REQUEST_TIMEOUT',
+  );
+  assert.equal(limiter.stats().active, 0);
+  const controller = new AbortController();
+  const pending = transport.request(`${base}/slow`, { signal: controller.signal, timeoutMs: 2000 });
+  setTimeout(() => controller.abort(), 25);
+  await assert.rejects(() => pending, (error) => error.code === 'ABORTED');
+  assert.equal(limiter.stats().active, 0);
+  const ok = await transport.request(`${base}/ok`, { timeoutMs: 2000 });
+  assert.equal(ok.statusCode, 200);
 });
 
 test('内容类型限制：text/plain 可由调用方放行，application/pdf 默认拒绝', async (t) => {

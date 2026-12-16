@@ -1,5 +1,6 @@
-// 响应体安全读取：内容类型白名单、流式字节上限、压缩解码、空闲超时与取消。
+// 响应体安全读取：内容类型白名单、原始字节与解压后字节双上限、压缩解码、空闲超时与取消。
 import zlib from 'node:zlib';
+import { Transform, Writable, pipeline } from 'node:stream';
 import { AppError } from '../errors.mjs';
 
 export function headerValue(headers, name) {
@@ -71,46 +72,105 @@ function decoderFor(encoding) {
   }
 }
 
+function destroyStreams(stages) {
+  for (const stream of stages) {
+    try { stream.destroy(); } catch { /* ignore */ }
+  }
+}
+
 /**
- * 流式读取 response 并强制最大字节数；使用解码后的字节计数，防压缩炸弹。
- * 返回 Buffer；超限、空闲超时、取消、解压失败都抛 AppError 并销毁流。
+ * 流式读取 response：
+ *   - 原始网络字节在进入解压器前受 maxWireBytes 限制；
+ *   - 解压后的字节受 maxBytes 限制；
+ *   - 不允许先聚合完整响应再检查；超出任何一层立即销毁底层响应/解压流。
+ * 返回解压后的 Buffer；超限、空闲超时、取消、解压失败都抛 AppError 并释放资源。
  */
 export function readResponseBody(response, {
   maxBytes,
+  maxWireBytes = maxBytes,
   idleTimeoutMs = 6000,
   signal = null,
 } = {}) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
     return Promise.reject(new AppError('INTERNAL_ERROR', 'maxBytes 必须是正整数'));
   }
-  const encoding = headerValue(response?.headers, 'content-encoding').trim().toLowerCase();
-  const decoder = decoderFor(encoding);
-  if (decoder === 'unsupported') {
-    try { response.destroy(); } catch { /* ignore */ }
-    return Promise.reject(new AppError('UNSUPPORTED_ENCODING', `不支持的 Content-Encoding：${encoding}`));
+  if (!Number.isSafeInteger(maxWireBytes) || maxWireBytes < 1) {
+    return Promise.reject(new AppError('INTERNAL_ERROR', 'maxWireBytes 必须是正整数'));
   }
   const source = response;
-  const stream = decoder ? source.pipe(decoder) : source;
+  const encoding = headerValue(source?.headers, 'content-encoding').trim().toLowerCase();
+  const decoder = decoderFor(encoding);
+  if (decoder === 'unsupported') {
+    try { source.destroy(); } catch { /* ignore */ }
+    return Promise.reject(new AppError('UNSUPPORTED_ENCODING', `不支持的 Content-Encoding：${encoding}`));
+  }
+
+  // Content-Length 可作为提前拒绝线索，但绝不能替代实际流式计数
+  const declaredRaw = headerValue(source?.headers, 'content-length').trim();
+  if (/^\d+$/.test(declaredRaw)) {
+    const declared = Number(declaredRaw);
+    if (Number.isSafeInteger(declared)) {
+      if (declared > maxWireBytes) {
+        try { source.destroy(); } catch { /* ignore */ }
+        return Promise.reject(new AppError('RESPONSE_WIRE_TOO_LARGE', `响应原始字节超过上限 ${maxWireBytes} 字节`));
+      }
+      if (!decoder && declared > maxBytes) {
+        try { source.destroy(); } catch { /* ignore */ }
+        return Promise.reject(new AppError('RESPONSE_TOO_LARGE', `响应超过上限 ${maxBytes} 字节`));
+      }
+    }
+  }
 
   return new Promise((resolve, reject) => {
     const chunks = [];
-    let total = 0;
+    let decodedBytes = 0;
+    let wireBytes = 0;
     let settled = false;
     let idleTimer = null;
+    let stageError = null;
+    const stages = [source];
+
+    const wireLimit = new Transform({
+      transform(chunk, _encoding, callback) {
+        if (settled) { callback(); return; }
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        wireBytes += buf.length;
+        if (wireBytes > maxWireBytes) {
+          stageError = new AppError('RESPONSE_WIRE_TOO_LARGE', `响应原始字节超过上限 ${maxWireBytes} 字节`);
+          callback(stageError);
+          return;
+        }
+        resetIdle();
+        callback(null, buf);
+      },
+    });
+    stages.push(wireLimit);
+    if (decoder) {
+      stages.push(decoder);
+    }
+    const sink = new Writable({
+      write(chunk, _encoding, callback) {
+        if (settled) { callback(); return; }
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        decodedBytes += buf.length;
+        if (decodedBytes > maxBytes) {
+          stageError = new AppError('RESPONSE_TOO_LARGE', `响应超过上限 ${maxBytes} 字节`);
+          callback(stageError);
+          return;
+        }
+        resetIdle();
+        chunks.push(buf);
+        callback();
+      },
+    });
+    stages.push(sink);
 
     const cleanup = () => {
       if (idleTimer) clearTimeout(idleTimer);
       signal?.removeEventListener?.('abort', onAbort);
-      stream.removeListener('data', onData);
-      stream.removeListener('end', onEnd);
-      stream.removeListener('error', onError);
-      stream.removeListener('aborted', onAborted);
-      if (source !== stream) source.removeListener('error', onError);
+      source.removeListener?.('aborted', onAborted);
     };
-    const destroyAll = () => {
-      try { stream.destroy(); } catch { /* ignore */ }
-      if (source !== stream) { try { source.destroy(); } catch { /* ignore */ } }
-    };
+    const destroyAll = () => destroyStreams(stages);
     const finish = (fn, value) => {
       if (settled) return;
       settled = true;
@@ -123,9 +183,13 @@ export function readResponseBody(response, {
       cleanup();
       let mapped = error;
       if (!(mapped instanceof AppError)) {
+        const code = String(mapped?.code ?? '');
         if (signal?.aborted) mapped = new AppError('ABORTED', '请求已取消');
-        else if (decoder) mapped = new AppError('RESPONSE_DECODE_ERROR', `响应解压失败：${error?.code ?? error?.message ?? 'unknown'}`);
-        else mapped = new AppError('NETWORK_ERROR', `读取响应失败：${error?.code ?? error?.message ?? 'unknown'}`);
+        else if (decoder && /^(Z_|ERR_ZLIB|BROTLI)/.test(code)) {
+          mapped = new AppError('RESPONSE_DECODE_ERROR', `响应解压失败：${code || mapped?.message || 'unknown'}`);
+        } else {
+          mapped = new AppError('NETWORK_ERROR', `读取响应失败：${code || mapped?.message || 'unknown'}`);
+        }
       }
       destroyAll();
       reject(mapped);
@@ -135,30 +199,17 @@ export function readResponseBody(response, {
       idleTimer = setTimeout(() => fail(new AppError('RESPONSE_IDLE_TIMEOUT', `响应空闲超时（${idleTimeoutMs}ms）`)), idleTimeoutMs);
     };
     const onAbort = () => fail(new AppError('ABORTED', '请求已取消'));
-    const onData = (chunk) => {
-      if (settled) return;
-      resetIdle();
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      total += buf.length;
-      if (total > maxBytes) {
-        fail(new AppError('RESPONSE_TOO_LARGE', `响应超过上限 ${maxBytes} 字节`));
-        return;
-      }
-      chunks.push(buf);
-    };
-    const onEnd = () => finish(resolve, Buffer.concat(chunks, total));
-    const onError = (error) => fail(error);
-    const onAborted = () => fail(new AppError('RESPONSE_ABORTED', '响应在读取过程中被中断'));
+    const onAborted = () => fail(stageError ?? new AppError('RESPONSE_ABORTED', '响应在读取过程中被中断'));
 
     if (signal) {
       if (signal.aborted) { fail(new AppError('ABORTED', '请求已取消')); return; }
       signal.addEventListener('abort', onAbort, { once: true });
     }
-    stream.on('data', onData);
-    stream.on('end', onEnd);
-    stream.on('error', onError);
-    stream.on('aborted', onAborted);
-    if (source !== stream) source.on('error', onError);
+    source.on?.('aborted', onAborted);
     resetIdle();
+    pipeline(stages, (error) => {
+      if (error) fail(error);
+      else finish(resolve, Buffer.concat(chunks, decodedBytes));
+    });
   });
 }

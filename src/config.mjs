@@ -7,7 +7,7 @@ export class ConfigError extends Error {
 }
 
 export const SERVER_NAME = 'search';
-export const SERVER_VERSION = '1.0.0';
+export const SERVER_VERSION = '1.1.0';
 
 export const DEFAULT_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
 
@@ -18,6 +18,10 @@ export const DEFAULTS = Object.freeze({
   maxRedirects: 5,
   maxResponseBytes: 5 * 1024 * 1024,
   maxSearchResponseBytes: 2 * 1024 * 1024,
+  maxWireBytes: 8 * 1024 * 1024,
+  htmlMaxTags: 30000,
+  htmlMaxDepth: 128,
+  htmlMaxNodes: 60000,
   maxFetchChars: 40000,
   defaultFetchChars: 8000,
   maxSearchCount: 20,
@@ -56,6 +60,10 @@ export function loadConfig(env = process.env) {
     maxRedirects: parsePositiveInt(env, 'SEARCH_MAX_REDIRECTS', DEFAULTS.maxRedirects, { min: 0, max: 20 }),
     maxResponseBytes: parsePositiveInt(env, 'SEARCH_MAX_RESPONSE_BYTES', DEFAULTS.maxResponseBytes, { min: 1024, max: 64 * 1024 * 1024 }),
     maxSearchResponseBytes: parsePositiveInt(env, 'SEARCH_MAX_SEARCH_BYTES', DEFAULTS.maxSearchResponseBytes, { min: 1024, max: 64 * 1024 * 1024 }),
+    maxWireBytes: parsePositiveInt(env, 'SEARCH_MAX_WIRE_BYTES', DEFAULTS.maxWireBytes, { min: 1024, max: 256 * 1024 * 1024 }),
+    htmlMaxTags: parsePositiveInt(env, 'SEARCH_HTML_MAX_TAGS', DEFAULTS.htmlMaxTags, { min: 100, max: 500000 }),
+    htmlMaxDepth: parsePositiveInt(env, 'SEARCH_HTML_MAX_DEPTH', DEFAULTS.htmlMaxDepth, { min: 8, max: 2000 }),
+    htmlMaxNodes: parsePositiveInt(env, 'SEARCH_HTML_MAX_NODES', DEFAULTS.htmlMaxNodes, { min: 100, max: 1000000 }),
     maxFetchChars: DEFAULTS.maxFetchChars,
     defaultFetchChars: DEFAULTS.defaultFetchChars,
     maxSearchCount: DEFAULTS.maxSearchCount,
@@ -70,7 +78,6 @@ export function loadConfig(env = process.env) {
     braveRetryBaseMs: parsePositiveInt(env, 'SEARCH_BRAVE_RETRY_BASE_MS', DEFAULTS.braveRetryBaseMs, { min: 1, max: 60000 }),
     braveMaxTokens: parsePositiveInt(env, 'SEARCH_BRAVE_MAX_TOKENS', DEFAULTS.braveMaxTokens, { min: 256, max: 32768 }),
     userAgent: String(env.SEARCH_USER_AGENT ?? '').trim() || DEFAULT_USER_AGENT,
-    proxy: '',
     braveEnabled: false,
     braveApiKey: '',
     warnings,

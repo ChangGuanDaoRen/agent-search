@@ -55,14 +55,43 @@ export function parseTagAttributes(tagText) {
   return attrs;
 }
 
-/** 解析标签属性的布尔/无值形态（如 hidden）。 */
-export function findTags(html, tagName) {
-  const pattern = new RegExp(`<${tagName}\\b[^>]*>`, 'gi');
-  return [...String(html ?? '').matchAll(pattern)].map((match) => ({
-    raw: match[0],
-    attrs: parseTagAttributes(match[0]),
-    index: match.index,
-  }));
+/** class 属性按空白分词、大小写不敏感匹配（不依赖 class 顺序或引号风格）。 */
+export function hasClassToken(attrs, className) {
+  const want = String(className ?? '').toLowerCase();
+  if (want === '') return false;
+  const tokens = String(attrs?.class ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+  return tokens.includes(want);
+}
+
+/**
+ * 找出指定 tag（可省略为任意 tag）且带指定 class 的元素，返回属性与内部 HTML。
+ * 开始标签扫描尊重单/双/无引号属性；括号内的 > 不会提前截断标签。
+ */
+export function findElements(html, { tag = null, className = null } = {}) {
+  const source = String(html ?? '');
+  const wanted = tag ? String(tag).toLowerCase() : null;
+  const openRe = /<\s*([A-Za-z][A-Za-z0-9:-]*)\b((?:[^>"']|"[^"]*"|'[^']*')*)>/g;
+  const out = [];
+  let match;
+  while ((match = openRe.exec(source))) {
+    const currentTag = match[1].toLowerCase();
+    if (wanted && currentTag !== wanted) continue;
+    const attrs = parseTagAttributes(match[0]);
+    if (className && !hasClassToken(attrs, className)) continue;
+    const closeRe = new RegExp(`</${currentTag}\\s*>`, 'ig');
+    closeRe.lastIndex = openRe.lastIndex;
+    const close = closeRe.exec(source);
+    const innerEnd = close ? close.index : source.length;
+    out.push({
+      tag: currentTag,
+      attrs,
+      inner: source.slice(openRe.lastIndex, innerEnd),
+      start: match.index,
+      end: close ? closeRe.lastIndex : source.length,
+      closed: Boolean(close),
+    });
+  }
+  return out;
 }
 
 export function truncateByCodePoints(text, maxChars) {

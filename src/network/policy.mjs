@@ -146,17 +146,13 @@ export function classifyAddress(address) {
     const bytes = parseIPv6Bytes(text);
     if (!bytes) return { public: false, family: 6, reason: 'invalid_ipv6' };
     const value = bytesToBigInt(bytes);
-    // IPv4-mapped IPv6：::ffff:0:0/96，按内嵌 IPv4 判断
+    // IPv4-mapped IPv6（::ffff:0:0/96）：IANA 登记为 Globally Reachable=False，整段拒绝。
+    // 不再按内嵌 IPv4 是否公网放行，避免 ::ffff:8.8.8.8 一类地址绕过策略。
     const mappedPrefix = new Uint8Array(12);
     mappedPrefix[10] = 0xff;
     mappedPrefix[11] = 0xff;
     if (first16Prefix(bytes, mappedPrefix)) {
-      const v4 = checkIPv4Bytes(embeddedIPv4(bytes, 12));
-      return {
-        public: v4.public,
-        family: 6,
-        reason: v4.public ? 'ipv4-mapped-global' : `ipv4-mapped ${v4.reason}`,
-      };
+      return { public: false, family: 6, reason: 'IPv4-mapped IPv6 ::ffff:0:0/96（Globally Reachable=False）' };
     }
     // NAT64 well-known prefix 64:ff9b::/96：也按内嵌 IPv4 判断，防止借 NAT64 绕回内网
     const nat64Prefix = parseIPv6Bytes('64:ff9b::');

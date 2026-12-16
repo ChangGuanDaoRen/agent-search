@@ -1,13 +1,17 @@
 // 配置解析：环境变量校验、代理警告、Brave Key 不进入序列化输出。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadConfig, ConfigError, SERVER_VERSION } from '../src/config.mjs';
+import { loadConfig, ConfigError, SERVER_VERSION, DEFAULTS } from '../src/config.mjs';
 
 test('配置：默认值、环境变量覆盖与非法值拒绝', () => {
   const def = loadConfig({});
-  assert.equal(SERVER_VERSION, '1.0.0');
+  assert.equal(SERVER_VERSION, '1.1.0');
   assert.equal(def.requestTimeoutMs, 12000);
   assert.equal(def.maxRedirects, 5);
+  assert.equal(def.maxWireBytes, DEFAULTS.maxWireBytes);
+  assert.equal(def.htmlMaxTags, DEFAULTS.htmlMaxTags);
+  assert.equal(def.htmlMaxDepth, DEFAULTS.htmlMaxDepth);
+  assert.equal(def.htmlMaxNodes, DEFAULTS.htmlMaxNodes);
   assert.equal(def.braveEnabled, false);
   assert.equal(def.braveApiKey, '');
   assert.deepEqual(def.warnings, []);
@@ -19,6 +23,10 @@ test('配置：默认值、环境变量覆盖与非法值拒绝', () => {
     SEARCH_MAX_PROVIDER_CONCURRENCY: '1',
     SEARCH_MAX_QUEUE: '0',
     SEARCH_MAX_URL_LENGTH: '1024',
+    SEARCH_MAX_WIRE_BYTES: '2048',
+    SEARCH_HTML_MAX_TAGS: '500',
+    SEARCH_HTML_MAX_DEPTH: '32',
+    SEARCH_HTML_MAX_NODES: '800',
   });
   assert.equal(cfg.requestTimeoutMs, 3000);
   assert.equal(cfg.maxRedirects, 3);
@@ -26,6 +34,10 @@ test('配置：默认值、环境变量覆盖与非法值拒绝', () => {
   assert.equal(cfg.maxProviderConcurrent, 1);
   assert.equal(cfg.maxQueueSize, 0);
   assert.equal(cfg.maxUrlLength, 1024);
+  assert.equal(cfg.maxWireBytes, 2048);
+  assert.equal(cfg.htmlMaxTags, 500);
+  assert.equal(cfg.htmlMaxDepth, 32);
+  assert.equal(cfg.htmlMaxNodes, 800);
 
   for (const env of [
     { SEARCH_TIMEOUT_MS: 'abc' },
@@ -33,6 +45,10 @@ test('配置：默认值、环境变量覆盖与非法值拒绝', () => {
     { SEARCH_MAX_REDIRECTS: '-1' },
     { SEARCH_MAX_CONCURRENCY: '0' },
     { SEARCH_MAX_RESPONSE_BYTES: '100' },
+    { SEARCH_MAX_WIRE_BYTES: '100' },
+    { SEARCH_HTML_MAX_TAGS: '10' },
+    { SEARCH_HTML_MAX_DEPTH: '2' },
+    { SEARCH_HTML_MAX_NODES: '10' },
     { SEARCH_BRAVE_CONTEXT_THRESHOLD_MODE: 'invalid' },
   ]) {
     assert.throws(() => loadConfig(env), (error) => error instanceof ConfigError, JSON.stringify(env));
@@ -45,7 +61,6 @@ test('配置：SEARCH_PROXY 只产生忽略警告；BRAVE_API_KEY 不被 JSON �
   assert.equal(cfg.warnings.length, 1);
   assert.match(cfg.warnings[0], /SEARCH_PROXY 已忽略/);
   assert.equal(JSON.stringify(cfg).includes('secret-proxy-pass'), false);
-  assert.equal(cfg.proxy, '');
   assert.equal(cfg.braveEnabled, true);
   assert.equal(cfg.braveApiKey, key);
   assert.equal(JSON.stringify(cfg).includes(key), false);

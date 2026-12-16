@@ -1,13 +1,13 @@
 // DuckDuckGo HTML 与 Lite 搜索结果 Provider。
 import { AppError } from '../../errors.mjs';
 import { decodeBuffer } from '../../network/body.mjs';
-import { decodeHtmlEntities, stripTags } from '../../content/html.mjs';
+import { findElements, stripTags } from '../../content/html.mjs';
 import { normalizeSearchResults } from '../normalize.mjs';
 
 const HTML_TYPES = ['text/html', 'application/xhtml+xml'];
 
 function unwrapDdgUrl(href) {
-  let url = decodeHtmlEntities(href).trim();
+  let url = String(href ?? '').trim();
   if (url.startsWith('//')) url = `https:${url}`;
   try {
     const parsed = new URL(url);
@@ -20,64 +20,35 @@ function unwrapDdgUrl(href) {
   return url;
 }
 
-function extractAnchorsByClass(html, className) {
-  const pattern = new RegExp(`<a\\b[^>]*class="[^"]*\\b${className}\\b[^"]*"[^>]*>`, 'gi');
+function parseByClass(html, titleClass, snippetClass) {
+  const titles = findElements(html, { tag: 'a', className: titleClass });
+  const snippets = findElements(html, { className: snippetClass });
   const out = [];
-  let match;
-  while ((match = pattern.exec(html))) {
-    const tag = match[0];
-    const href = tag.match(/href\s*=\s*"([^"]*)"/i) ?? tag.match(/href\s*=\s*'([^']*)'/i);
-    const start = pattern.lastIndex;
-    const end = html.indexOf('</a>', start);
-    if (end < 0) continue;
-    out.push({ href: href ? href[1] : '', text: stripTags(html.slice(start, end)) });
-    pattern.lastIndex = end + 4;
-  }
-  return out;
-}
-
-function extractElementsByClass(html, className) {
-  const pattern = new RegExp(`<([a-z][a-z0-9]*)\\b[^>]*class="[^"]*\\b${className}\\b[^"]*"[^>]*>([\\s\\S]*?)<\\/\\1>`, 'gi');
-  const out = [];
-  let match;
-  while ((match = pattern.exec(html))) {
-    out.push(stripTags(match[2]));
+  for (let index = 0; index < titles.length; index += 1) {
+    const title = titles[index];
+    const href = title.attrs.href;
+    if (!href) continue;
+    const url = unwrapDdgUrl(href);
+    if (!/^https?:\/\//i.test(url)) continue;
+    // 摘要按文档位置配对到当前标题之后、下一个标题之前，缺失摘要不影响后续条目
+    const nextTitleStart = titles[index + 1]?.start ?? Number.POSITIVE_INFINITY;
+    const snippet = snippets.find((item) => item.start > title.start && item.start < nextTitleStart);
+    out.push({
+      title: stripTags(title.inner) || '(无标题)',
+      url,
+      snippet: snippet ? stripTags(snippet.inner) : '',
+      publishedAt: null,
+    });
   }
   return out;
 }
 
 export function parseDdgHtml(html) {
-  const titles = extractAnchorsByClass(String(html ?? ''), 'result__a');
-  const snippets = extractElementsByClass(String(html ?? ''), 'result__snippet');
-  const out = [];
-  for (let index = 0; index < titles.length; index += 1) {
-    const url = unwrapDdgUrl(titles[index].href);
-    if (!/^https?:\/\//i.test(url)) continue;
-    out.push({
-      title: titles[index].text || '(无标题)',
-      url,
-      snippet: snippets[index] ?? '',
-      publishedAt: null,
-    });
-  }
-  return out;
+  return parseByClass(String(html ?? ''), 'result__a', 'result__snippet');
 }
 
 export function parseDdgLiteHtml(html) {
-  const titles = extractAnchorsByClass(String(html ?? ''), 'result-link');
-  const snippets = extractElementsByClass(String(html ?? ''), 'result-snippet');
-  const out = [];
-  for (let index = 0; index < titles.length; index += 1) {
-    const url = unwrapDdgUrl(titles[index].href);
-    if (!/^https?:\/\//i.test(url)) continue;
-    out.push({
-      title: titles[index].text || '(无标题)',
-      url,
-      snippet: snippets[index] ?? '',
-      publishedAt: null,
-    });
-  }
-  return out;
+  return parseByClass(String(html ?? ''), 'result-link', 'result-snippet');
 }
 
 function buildDdgUrl(id, query, options) {

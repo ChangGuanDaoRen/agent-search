@@ -6,7 +6,9 @@ import readline from 'node:readline';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AppError } from '../src/errors.mjs';
-import { createApp, createMcpProtocol, SUPPORTED_PROTOCOL_VERSIONS } from '../server.mjs';
+import {
+  createApp, createMcpProtocol, LEGACY_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, SERVER_VERSION, isValidRequestId,
+} from '../server.mjs';
 import { testConfig, waitFor } from '../scripts/test-helpers.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -34,17 +36,19 @@ test('协议：initialize 版本协商、ping、tools/list、id 类型与通知�
   await waitFor(() => sent.some((m) => m.id === 1));
   assert.equal(sent.find((m) => m.id === 1).result.protocolVersion, '2025-06-18');
   assert.equal(sent.find((m) => m.id === 1).result.serverInfo.name, 'search');
-  assert.equal(sent.find((m) => m.id === 1).result.serverInfo.version, '1.0.0');
+  assert.equal(sent.find((m) => m.id === 1).result.serverInfo.version, SERVER_VERSION);
+  assert.equal(sent.find((m) => m.id === 1).result.protocolVersion, '2025-06-18');
+  assert.equal('resultType' in sent.find((m) => m.id === 1).result, false, '旧版响应不得加入 resultType');
   assert.deepEqual(sent.find((m) => m.id === 1).result.capabilities, { tools: { listChanged: false } });
   assert.match(sent.find((m) => m.id === 1).result.instructions, /不可信外部内容/);
 
   send({ jsonrpc: '2.0', id: 'abc', method: 'initialize', params: { protocolVersion: '1999-01-01' } });
   await waitFor(() => sent.some((m) => m.id === 'abc'));
-  assert.equal(sent.find((m) => m.id === 'abc').result.protocolVersion, SUPPORTED_PROTOCOL_VERSIONS[0]);
+  assert.equal(sent.find((m) => m.id === 'abc').result.protocolVersion, LEGACY_PROTOCOL_VERSIONS[0]);
 
-  send({ jsonrpc: '2.0', id: null, method: 'ping' });
-  await waitFor(() => sent.some((m) => m.id === null));
-  assert.deepEqual(sent.find((m) => m.id === null).result, {});
+  send({ jsonrpc: '2.0', id: 0, method: 'ping' });
+  await waitFor(() => sent.some((m) => m.id === 0));
+  assert.deepEqual(sent.find((m) => m.id === 0).result, {});
 
   send({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   await waitFor(() => sent.some((m) => m.id === 2));
@@ -248,7 +252,7 @@ test('真实 stdio 子进程：初始化/tools/list/错误分类、通知无回�
   try {
     const init = await request('initialize', { protocolVersion: '2025-06-18' });
     assert.equal(init.result.protocolVersion, '2025-06-18');
-    assert.equal(init.result.serverInfo.version, '1.0.0');
+    assert.equal(init.result.serverInfo.version, '1.1.0');
     const list = await request('tools/list', {});
     const names = list.result.tools.map((t) => t.name).sort();
     assert.deepEqual(names, ['fetch', 'search']);
@@ -326,4 +330,364 @@ test('真实 stdio 子进程：配置非法以退出码 2 退出，错误走 std
   assert.equal(stdout, '');
   assert.match(stderr, /配置错误/);
   assert.match(stderr, /SEARCH_TIMEOUT_MS/);
+});
+
+
+/* -------------------- P0：请求 ID / 重复 ID / 取消槽位 / 关闭 -------------------- */
+
+const MODERN_META = {
+  'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+  'io.modelcontextprotocol/clientCapabilities': {},
+  'io.modelcontextprotocol/clientInfo': { name: 'test-client', version: '1.0.0' },
+};
+const modernParams = (extra = {}) => ({ ...extra, _meta: { ...MODERN_META } });
+
+test('请求 ID 严格校验：只接受字符串或安全整数，null/小数/非安全整数/对象/数组/布尔都拒绝且不执行', async () => {
+  assert.equal(isValidRequestId('abc'), true);
+  assert.equal(isValidRequestId(0), true);
+  assert.equal(isValidRequestId(-1), true);
+  assert.equal(isValidRequestId(Number.MAX_SAFE_INTEGER), true);
+  assert.equal(isValidRequestId(null), false);
+  assert.equal(isValidRequestId(1.5), false);
+  assert.equal(isValidRequestId(Number.MAX_SAFE_INTEGER + 1), false);
+  assert.equal(isValidRequestId({}), false);
+  assert.equal(isValidRequestId([]), false);
+  assert.equal(isValidRequestId(true), false);
+
+  let calls = 0;
+  const { sent, send, protocol } = makeProtocol({ callTool: async () => { calls += 1; return { ok: true }; } });
+  for (const badId of [null, 1.5, 9007199254740992, { bad: true }, [], true]) {
+    send({ jsonrpc: '2.0', id: badId, method: 'tools/call', params: { name: 'search', arguments: { query: 'x' } } });
+    const response = sent.at(-1);
+    assert.equal(response.error.code, -32600, JSON.stringify(badId));
+    assert.equal(response.id, null, JSON.stringify(badId));
+  }
+  protocol.handleLine('{"jsonrpc":"2.0","id":1e400,"method":"ping"}');
+  if (sent.at(-1).error) assert.equal(sent.at(-1).error.code, -32600);
+  await settle();
+  assert.equal(calls, 0, '非法 ID 不得进入请求执行流程');
+
+  // params 只接受对象；数组/字符串/null 都拒绝
+  for (const badParams of [[], 'x', null]) {
+    send({ jsonrpc: '2.0', id: 1, method: 'ping', params: badParams });
+    assert.equal(sent.at(-1).error.code, -32602, JSON.stringify(badParams));
+    assert.equal(sent.at(-1).id, 1);
+  }
+  // 合法字符串/整数 ID 正常处理
+  send({ jsonrpc: '2.0', id: 'str-id', method: 'ping' });
+  send({ jsonrpc: '2.0', id: -2, method: 'ping' });
+  await waitFor(() => sent.some((m) => m.id === 'str-id') && sent.some((m) => m.id === -2));
+  assert.deepEqual(sent.find((m) => m.id === 'str-id').result, {});
+  assert.deepEqual(sent.find((m) => m.id === -2).result, {});
+});
+
+test('重复在途 ID：第二个请求被拒绝，不覆盖记录、不增加任务、不改变并发计数', async () => {
+  const pending = [];
+  let calls = 0;
+  const { sent, send, protocol } = makeProtocol({
+    config: testConfig({ SEARCH_MAX_MCP_INFLIGHT: '1' }),
+    callTool: (name, args) => {
+      calls += 1;
+      return new Promise((resolve) => pending.push({ resolve, args }));
+    },
+  });
+  send({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'search', arguments: { query: 'first' } } });
+  await waitFor(() => pending.length === 1);
+  assert.equal(protocol.inFlightCount(), 1);
+
+  // 同 ID 重复在途：错误返回，不启动第二个任务
+  send({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'search', arguments: { query: 'second' } } });
+  const duplicate = sent.find((m) => m.id === 7 && m.error);
+  assert.ok(duplicate, '重复 ID 应返回 JSON-RPC 错误');
+  assert.equal(duplicate.error.code, -32600);
+  assert.equal(calls, 1);
+  assert.equal(protocol.inFlightCount(), 1);
+
+  // 另一个新 ID 仍受 maxMcpInflight 限制（重复 ID 不能绕过并发上限）
+  send({ jsonrpc: '2.0', id: 8, method: 'ping' });
+  assert.equal(sent.find((m) => m.id === 8).error.code, -32000);
+
+  pending[0].resolve({ ok: 'first-done' });
+  await waitFor(() => sent.some((m) => m.id === 7 && m.result));
+  assert.match(sent.find((m) => m.id === 7 && m.result).result.content[0].text, /first-done/);
+  await waitFor(() => protocol.inFlightCount() === 0);
+
+  // 原请求结束后，同一 ID 可以重新使用
+  send({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'search', arguments: { query: 'again' } } });
+  await waitFor(() => pending.length === 2);
+  assert.equal(calls, 2);
+  pending[1].resolve({ ok: 'again-done' });
+  await waitFor(() => sent.some((m) => m.id === 7 && m.result && m.result.content[0].text.includes('again-done')));
+  await waitFor(() => protocol.inFlightCount() === 0);
+});
+
+test('取消后的槽位：任务真正结束前不释放；同 ID 不能立即复用；任务 finally 后才释放', async () => {
+  const pending = [];
+  const signals = [];
+  const { sent, send, protocol } = makeProtocol({
+    config: testConfig({ SEARCH_MAX_MCP_INFLIGHT: '1' }),
+    callTool: (name, args, { signal }) => new Promise((resolve, reject) => {
+      signals.push(signal);
+      pending.push({ name, args, resolve, reject, signal, aborted: false });
+      signal.addEventListener('abort', () => { pending.at(-1).aborted = true; }, { once: true });
+    }),
+  });
+  send({ jsonrpc: '2.0', id: 42, method: 'tools/call', params: { name: 'search', arguments: { query: 'cancel-me' } } });
+  await waitFor(() => pending.length === 1);
+  assert.equal(protocol.inFlightCount(), 1);
+
+  send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 42, reason: 'user' } });
+  await waitFor(() => signals[0].aborted === true);
+  assert.equal(protocol.inFlightCount(), 1, '取消通知后槽位不能立即释放');
+  assert.equal(pending[0].aborted, true);
+
+  // 取消后但仍未结束：同 ID 再次请求被拒绝，其它 ID 也受并发上限约束
+  send({ jsonrpc: '2.0', id: 42, method: 'tools/call', params: { name: 'search', arguments: { query: 'reuse-too-early' } } });
+  assert.equal(sent.find((m) => m.id === 42 && m.error)?.error.code, -32600);
+  send({ jsonrpc: '2.0', id: 43, method: 'ping' });
+  assert.equal(sent.find((m) => m.id === 43).error.code, -32000);
+
+  // 任务真正结束后，由 finally 释放；取消的请求全程不得发响应
+  pending[0].resolve({ ok: 'late-cancelled' });
+  await waitFor(() => protocol.inFlightCount() === 0);
+  await settle();
+  assert.equal(sent.some((m) => m.id === 42 && m.result), false, '已取消请求不能发送响应');
+
+  // 槽位释放后同 ID 可重新使用
+  send({ jsonrpc: '2.0', id: 42, method: 'tools/call', params: { name: 'search', arguments: { query: 'after-cleanup' } } });
+  await waitFor(() => pending.length === 2);
+  pending[1].resolve({ ok: 'fresh' });
+  await waitFor(() => sent.some((m) => m.id === 42 && m.result && m.result.content[0].text.includes('fresh')));
+});
+
+test('服务关闭：所有在途任务都收到取消信号，任务结束后记录才清理，且不再输出响应', async () => {
+  const pending = [];
+  const signals = [];
+  const { sent, send, protocol } = makeProtocol({
+    callTool: (name, args, { signal }) => new Promise((resolve, reject) => {
+      signals.push(signal);
+      pending.push({ resolve, reject });
+      signal.addEventListener('abort', () => reject(new AppError('ABORTED', 'closed')), { once: true });
+    }),
+  });
+  send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'search', arguments: { query: 'a' } } });
+  send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'search', arguments: { query: 'b' } } });
+  await waitFor(() => pending.length === 2);
+  assert.equal(protocol.inFlightCount(), 2);
+  const beforeClose = sent.length;
+  protocol.close();
+  assert.equal(signals[0].aborted, true);
+  assert.equal(signals[1].aborted, true);
+  await waitFor(() => protocol.inFlightCount() === 0);
+  await settle();
+  assert.equal(sent.length, beforeClose, '关闭后不得再发送响应');
+  // 关闭后的输入不再处理
+  send({ jsonrpc: '2.0', id: 3, method: 'ping' });
+  await settle();
+  assert.equal(sent.length, beforeClose);
+});
+
+/* -------------------- P1：MCP 2026-07-28 现代协议双兼容 -------------------- */
+
+test('现代协议：server/discover 返回完整发现结果与 serverInfo，能力只声明 tools', async () => {
+  const tools = [{ name: 'search' }, { name: 'fetch' }];
+  const { sent, send } = makeProtocol({ tools });
+  send({ jsonrpc: '2.0', id: 'discover-1', method: 'server/discover', params: modernParams() });
+  await waitFor(() => sent.some((m) => m.id === 'discover-1'));
+  const result = sent.find((m) => m.id === 'discover-1').result;
+  assert.equal(result.resultType, 'complete');
+  assert.ok(result.supportedVersions.includes(MODERN_PROTOCOL_VERSION));
+  assert.deepEqual(result.capabilities, { tools: { listChanged: false } });
+  assert.equal(result._meta['io.modelcontextprotocol/serverInfo'].name, 'search');
+  assert.equal(result._meta['io.modelcontextprotocol/serverInfo'].version, SERVER_VERSION);
+  assert.match(result.instructions, /不可信外部内容/);
+  assert.equal(result.ttlMs > 0, true);
+  assert.equal(typeof result.cacheScope, 'string');
+  assert.equal('resources' in result.capabilities, false);
+});
+
+test('现代协议：版本逐请求校验，不支持版本返回 -32022 与 supported/requested，缺元数据返回 -32602', async () => {
+  let calls = 0;
+  const { sent, send } = makeProtocol({ callTool: async () => { calls += 1; return { ok: true }; } });
+  send({
+    jsonrpc: '2.0', id: 1, method: 'server/discover',
+    params: { _meta: { ...MODERN_META, 'io.modelcontextprotocol/protocolVersion': '1900-01-01' } },
+  });
+  await waitFor(() => sent.some((m) => m.id === 1));
+  const err = sent.find((m) => m.id === 1).error;
+  assert.equal(err.code, -32022);
+  assert.deepEqual(err.data, { supported: [MODERN_PROTOCOL_VERSION], requested: '1900-01-01' });
+
+  send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'search', arguments: { query: 'x' }, _meta: { ...MODERN_META, 'io.modelcontextprotocol/protocolVersion': '1900-01-01' } } });
+  await waitFor(() => sent.some((m) => m.id === 2));
+  assert.equal(sent.find((m) => m.id === 2).error.code, -32022);
+  assert.equal(calls, 0, '不支持版本的请求不得执行工具');
+
+  const malformed = [
+    [3, { name: 'search', arguments: { query: 'x' }, _meta: {} }],
+    [4, { name: 'search', arguments: { query: 'x' }, _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' } }],
+    [5, { name: 'search', arguments: { query: 'x' }, _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': [] } }],
+    [6, { name: 'search', arguments: { query: 'x' }, _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {}, 'io.modelcontextprotocol/clientInfo': { name: 'x' } } }],
+    [7, { name: 'search', arguments: { query: 'x' }, _meta: [] }],
+  ];
+  for (const [id, params] of malformed) {
+    send({ jsonrpc: '2.0', id, method: 'tools/call', params });
+    await waitFor(() => sent.some((m) => m.id === id));
+    assert.equal(sent.find((m) => m.id === id).error.code, -32602, String(id));
+  }
+  send({ jsonrpc: '2.0', id: 8, method: 'server/discover' });
+  await waitFor(() => sent.some((m) => m.id === 8));
+  assert.equal(sent.find((m) => m.id === 8).error.code, -32602);
+  assert.equal(calls, 0);
+});
+
+test('现代协议：tools/list/ping/tools/call 结果包含 resultType=complete 与 serverInfo；工具失败仍是 isError 结果', async () => {
+  const tools = [{ name: 'search' }, { name: 'fetch' }];
+  const { sent, send } = makeProtocol({
+    tools,
+    callTool: async (name, args) => {
+      if (name === 'fetch' && args.url === 'bad') throw new AppError('FETCH_BAD_URL', 'URL 不合法');
+      return { ok: true, echo: args };
+    },
+  });
+  send({ jsonrpc: '2.0', id: 10, method: 'tools/list', params: modernParams() });
+  await waitFor(() => sent.some((m) => m.id === 10));
+  const list = sent.find((m) => m.id === 10).result;
+  assert.equal(list.resultType, 'complete');
+  assert.deepEqual(list.tools, tools);
+  assert.equal(list._meta['io.modelcontextprotocol/serverInfo'].name, 'search');
+
+  send({ jsonrpc: '2.0', id: 11, method: 'ping', params: modernParams() });
+  await waitFor(() => sent.some((m) => m.id === 11));
+  const ping = sent.find((m) => m.id === 11).result;
+  assert.equal(ping.resultType, 'complete');
+  assert.equal(ping._meta['io.modelcontextprotocol/serverInfo'].version, SERVER_VERSION);
+
+  send({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: modernParams({ name: 'search', arguments: { query: 'x' } }) });
+  await waitFor(() => sent.some((m) => m.id === 12));
+  const ok = sent.find((m) => m.id === 12).result;
+  assert.equal(ok.resultType, 'complete');
+  assert.deepEqual(JSON.parse(ok.content[0].text), { ok: true, echo: { query: 'x' } });
+  assert.ok(ok._meta['io.modelcontextprotocol/serverInfo']);
+
+  send({ jsonrpc: '2.0', id: 13, method: 'tools/call', params: modernParams({ name: 'fetch', arguments: { url: 'bad' } }) });
+  await waitFor(() => sent.some((m) => m.id === 13));
+  const failed = sent.find((m) => m.id === 13).result;
+  assert.equal(failed.isError, true);
+  assert.equal(failed.resultType, 'complete');
+  assert.match(failed.content[0].text, /FETCH_BAD_URL/);
+  assert.ok(failed._meta['io.modelcontextprotocol/serverInfo']);
+
+  send({ jsonrpc: '2.0', id: 14, method: 'tools/call', params: modernParams({ name: 'fetch', arguments: 'bad' }) });
+  await waitFor(() => sent.some((m) => m.id === 14));
+  assert.equal(sent.find((m) => m.id === 14).error.code, -32602);
+});
+
+test('新旧协议共存：legacy initialize 不影响现代请求的逐请求版本校验；旧版结果不加入新版字段', async () => {
+  let calls = 0;
+  const { sent, send } = makeProtocol({ callTool: async () => { calls += 1; return { ok: true }; } });
+  send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
+  await waitFor(() => sent.some((m) => m.id === 1));
+  const legacyInit = sent.find((m) => m.id === 1).result;
+  assert.equal(legacyInit.protocolVersion, '2025-06-18');
+  assert.equal('resultType' in legacyInit, false);
+
+  send({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  await waitFor(() => sent.some((m) => m.id === 2));
+  assert.equal('resultType' in sent.find((m) => m.id === 2).result, false);
+  assert.equal('_meta' in sent.find((m) => m.id === 2).result, false);
+
+  send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'search', arguments: { query: 'old' } } });
+  await waitFor(() => sent.some((m) => m.id === 3));
+  assert.equal('resultType' in sent.find((m) => m.id === 3).result, false);
+  assert.equal(calls, 1);
+
+  // 旧版协商版本不能被拿来放行新版请求：现代请求必须独立提供合法 _meta 版本
+  send({
+    jsonrpc: '2.0', id: 4, method: 'tools/call',
+    params: { name: 'search', arguments: { query: 'new' }, _meta: { ...MODERN_META, 'io.modelcontextprotocol/protocolVersion': '2025-06-18' } },
+  });
+  await waitFor(() => sent.some((m) => m.id === 4));
+  assert.equal(sent.find((m) => m.id === 4).error.code, -32022);
+  assert.equal(calls, 1);
+
+  send({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: modernParams({ name: 'search', arguments: { query: 'new' } }) });
+  await waitFor(() => sent.some((m) => m.id === 5));
+  const modern = sent.find((m) => m.id === 5).result;
+  assert.equal(modern.resultType, 'complete');
+  assert.ok(modern._meta['io.modelcontextprotocol/serverInfo']);
+  assert.equal(calls, 2);
+});
+
+test('真实 stdio 子进程：现代协议 discover/list/ping/工具失败/版本错误与旧版 initialize 同时可用', async () => {
+  const child = spawn(process.execPath, [SERVER], {
+    env: { ...process.env, BRAVE_API_KEY: '', SEARCH_TIMEOUT_MS: '2000' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const messages = [];
+  const rl = readline.createInterface({ input: child.stdout });
+  rl.on('line', (line) => { if (line.trim()) messages.push(line); });
+  let nextId = 100;
+  const rawRequest = (message) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('超时：' + message.method)), 6000);
+    const expectsId = Object.prototype.hasOwnProperty.call(message, 'id');
+    const check = setInterval(() => {
+      if (!expectsId) return;
+      const found = messages.find((line) => {
+        try { return JSON.parse(line).id === message.id; } catch { return false; }
+      });
+      if (found) { clearTimeout(timer); clearInterval(check); resolve(JSON.parse(found)); }
+    }, 10);
+    child.stdin.write(JSON.stringify(message) + '\n');
+  });
+  try {
+    const discover = await rawRequest({ jsonrpc: '2.0', id: 100, method: 'server/discover', params: modernParams() });
+    assert.equal(discover.result.resultType, 'complete');
+    assert.ok(discover.result.supportedVersions.includes(MODERN_PROTOCOL_VERSION));
+    assert.equal(discover.result.capabilities.tools.listChanged, false);
+    assert.equal(discover.result._meta['io.modelcontextprotocol/serverInfo'].version, '1.1.0');
+
+    const list = await rawRequest({ jsonrpc: '2.0', id: 101, method: 'tools/list', params: modernParams() });
+    assert.equal(list.result.resultType, 'complete');
+    assert.deepEqual(list.result.tools.map((t) => t.name).sort(), ['fetch', 'search']);
+    assert.equal(list.result._meta['io.modelcontextprotocol/serverInfo'].name, 'search');
+
+    const ping = await rawRequest({ jsonrpc: '2.0', id: 102, method: 'ping', params: modernParams() });
+    assert.equal(ping.result.resultType, 'complete');
+
+    const modernCall = await rawRequest({ jsonrpc: '2.0', id: 103, method: 'tools/call', params: modernParams({ name: 'search', arguments: { query: '   ' } }) });
+    assert.equal(modernCall.result.resultType, 'complete');
+    assert.equal(modernCall.result.isError, true);
+    assert.match(modernCall.result.content[0].text, /SEARCH_NO_QUERY/);
+
+    const unsupported = await rawRequest({
+      jsonrpc: '2.0', id: 104, method: 'server/discover',
+      params: { _meta: { ...MODERN_META, 'io.modelcontextprotocol/protocolVersion': '1900-01-01' } },
+    });
+    assert.equal(unsupported.error.code, -32022);
+    assert.deepEqual(unsupported.error.data, { supported: [MODERN_PROTOCOL_VERSION], requested: '1900-01-01' });
+
+    const missingMeta = await rawRequest({ jsonrpc: '2.0', id: 105, method: 'server/discover' });
+    assert.equal(missingMeta.error.code, -32602);
+
+    const legacyInit = await rawRequest({ jsonrpc: '2.0', id: 106, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
+    assert.equal(legacyInit.result.protocolVersion, '2025-06-18');
+    assert.equal('resultType' in legacyInit.result, false);
+    const legacyList = await rawRequest({ jsonrpc: '2.0', id: 107, method: 'tools/list' });
+    assert.equal('resultType' in legacyList.result, false);
+
+    // stdout 只能出现合法 JSON-RPC
+    for (const line of messages) {
+      const parsed = JSON.parse(line);
+      assert.equal(parsed.jsonrpc, '2.0');
+    }
+    const exitPromise = new Promise((resolve) => child.once('exit', resolve));
+    child.stdin.end();
+    const code = await Promise.race([exitPromise, new Promise((_, reject) => setTimeout(() => reject(new Error('未退出')), 3000))]);
+    assert.equal(code, 0);
+  } finally {
+    rl.close();
+    try { child.kill(); } catch { /* 已退出 */ }
+  }
 });

@@ -148,6 +148,7 @@ export function createTransport({
     const idleTimeoutMs = options.idleTimeoutMs ?? config.idleTimeoutMs;
     const allowedTypes = options.allowedContentTypes ?? HTML_CONTENT_TYPES;
     const maxBytes = options.maxBytes ?? config.maxResponseBytes;
+    const maxWireBytes = options.maxWireBytes ?? config.maxWireBytes;
     const module = isHttps ? https : http;
 
     return new Promise((resolve, reject) => {
@@ -238,6 +239,7 @@ export function createTransport({
           }
           readResponseBody(response, {
             maxBytes,
+            maxWireBytes,
             idleTimeoutMs,
             signal: hopController.signal,
           }).then((body) => {

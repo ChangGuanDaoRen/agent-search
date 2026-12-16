@@ -25,20 +25,24 @@ test('IPv4 地址分类：回环/私网/共享/链路本地/文档/保留/组播
   }
 });
 
-test('IPv6 地址分类：回环/未指定/ULA/链路本地/组播/文档/6to4/Teredo/mapped/NAT64 绕过都拒绝', () => {
+test('IPv6 地址分类：IPv4-mapped 整段拒绝，NAT64 按内嵌 IPv4 判断，其余特殊段拒绝', () => {
   for (const address of [
     '::1', '::', 'fc00::1', 'fd12:3456::1', 'fe80::1', 'fec0::1', 'ff02::1',
     '2001:db8::1', '2001::1', '2001:2::1', '2001:10::1', '2001:20::1',
     '2002:0808:0808::1', '3fff::1', '100::1', '64:ff9b:1::1',
     '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:10.0.0.1', '::ffff:192.168.1.1', '::ffff:169.254.169.254',
+    '::ffff:8.8.8.8', '::ffff:1.1.1.1',
     '64:ff9b::127.0.0.1', '64:ff9b::10.0.0.1', '64:ff9b::192.168.1.1',
   ]) {
     assert.equal(isPublicAddress(address), false, address);
     assert.equal(classifyAddress(address).public, false, address);
   }
-  for (const address of ['2001:4860:4860::8888', '2606:4700:4700::1111', '::ffff:8.8.8.8', '64:ff9b::8.8.8.8']) {
+  for (const address of ['2001:4860:4860::8888', '2606:4700:4700::1111', '64:ff9b::8.8.8.8']) {
     assert.equal(isPublicAddress(address), true, address);
   }
+  assert.match(classifyAddress('::ffff:8.8.8.8').reason, /IPv4-mapped/);
+  assert.equal(classifyAddress('64:ff9b::127.0.0.1').public, false);
+  assert.match(classifyAddress('64:ff9b::8.8.8.8').reason, /nat64-global/);
   assert.equal(isPrivateAddress('not-an-ip'), false);
 });
 
@@ -68,6 +72,7 @@ test('URL 校验：拒绝非法协议、凭据、控制字符、超长与各种�
     'http://192.0.2.1/',
     'http://[::1]/',
     'http://[::ffff:127.0.0.1]/',
+    'http://[::ffff:8.8.8.8]/',
     'http://[64:ff9b::127.0.0.1]/',
     'http://2130706433/', // 十进制 127.0.0.1
     'http://0x7f000001/', // 十六进制 127.0.0.1

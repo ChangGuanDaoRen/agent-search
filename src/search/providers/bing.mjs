@@ -1,13 +1,13 @@
 // Bing 搜索结果 Provider。
 import { AppError } from '../../errors.mjs';
 import { decodeBuffer } from '../../network/body.mjs';
-import { decodeHtmlEntities, stripTags } from '../../content/html.mjs';
+import { findElements, stripTags } from '../../content/html.mjs';
 import { normalizeSearchResults } from '../normalize.mjs';
 
 const HTML_TYPES = ['text/html', 'application/xhtml+xml'];
 
 function unwrapBingUrl(href) {
-  let url = decodeHtmlEntities(href).trim();
+  let url = String(href ?? '').trim();
   if (url.startsWith('//')) url = `https:${url}`;
   try {
     const parsed = new URL(url);
@@ -25,21 +25,22 @@ function unwrapBingUrl(href) {
 }
 
 export function parseBingHtml(html) {
-  const chunks = String(html ?? '').split(/<li[^>]*class="[^"]*\bb_algo\b[^"]*"[^>]*>/i).slice(1);
   const out = [];
-  for (const chunk of chunks) {
-    const heading = chunk.match(/<h2[^>]*>([\s\S]*?)<\/h2>/i);
-    if (!heading) continue;
-    const anchor = heading[1].match(/<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
-    if (!anchor) continue;
-    const url = unwrapBingUrl(anchor[1]);
+  const blocks = findElements(html, { tag: 'li', className: 'b_algo' });
+  for (const block of blocks) {
+    const heading = findElements(block.inner, { tag: 'h2' })[0] ?? null;
+    const anchor = findElements(heading ? heading.inner : block.inner, { tag: 'a' })[0] ?? null;
+    if (!anchor || !anchor.attrs.href) continue;
+    const url = unwrapBingUrl(anchor.attrs.href);
     if (!/^https?:\/\//i.test(url)) continue;
-    const para = chunk.match(/<p[^>]*>([\s\S]*?)<\/p>/i)
-      ?? chunk.match(/<div[^>]*class="[^"]*\bb_caption\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+    const title = stripTags(anchor.inner);
+    const para = findElements(block.inner, { tag: 'p' })[0]
+      ?? findElements(block.inner, { className: 'b_caption' })[0]
+      ?? null;
     out.push({
-      title: stripTags(anchor[2]) || '(无标题)',
+      title: title || '(无标题)',
       url,
-      snippet: para ? stripTags(para[1]) : '',
+      snippet: para ? stripTags(para.inner) : '',
       publishedAt: null,
     });
   }

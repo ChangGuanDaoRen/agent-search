@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { AppError } from '../src/errors.mjs';
 import { testConfig, fixture } from '../scripts/test-helpers.mjs';
 import { normalizeResultUrl, normalizeSearchResults } from '../src/search/normalize.mjs';
+import { createApp } from '../server.mjs';
 import { createBingProvider, parseBingHtml } from '../src/search/providers/bing.mjs';
 import { createDdgProvider } from '../src/search/providers/ddg.mjs';
 import { createDdgLiteProvider } from '../src/search/providers/ddg-lite.mjs';
@@ -201,7 +202,7 @@ test('搜索服务：有序回退时保留失败原因；全部失败汇总；�
   await assert.rejects(() => createSearchService({ config, transport: {}, providers: [okProvider] }).search({ query: 'q', provider: 'brave' }), (error) => error.code === 'BRAVE_API_KEY_MISSING');
 });
 
-test('搜索参数严格校验：query/count/country/searchLang/freshness', () => {
+test('搜索参数严格校验：query/count/country/searchLang/freshness/未知字段', () => {
   const config = testConfig();
   assert.equal(validateSearchOptions({ query: '  hi  ' }, config).query, 'hi');
   assert.throws(() => validateSearchOptions({ query: '   ' }, config), (error) => error.code === 'SEARCH_NO_QUERY');
@@ -212,6 +213,7 @@ test('搜索参数严格校验：query/count/country/searchLang/freshness', () =
   assert.throws(() => validateSearchOptions({ query: 'x', country: 'USA' }, config), (error) => error.code === 'SEARCH_INVALID_COUNTRY');
   assert.throws(() => validateSearchOptions({ query: 'x', searchLang: 'zh_CN!' }, config), (error) => error.code === 'SEARCH_INVALID_LANG');
   assert.throws(() => validateSearchOptions({ query: 'x', freshness: 'hour' }, config), (error) => error.code === 'SEARCH_INVALID_FRESHNESS');
+  assert.throws(() => validateSearchOptions({ query: 'x', proxy: 'http://evil' }, config), (error) => error.code === 'SEARCH_UNKNOWN_PARAM');
   const valid = validateSearchOptions({ query: 'x', count: 3, provider: 'bing', country: 'us', searchLang: 'zh-CN', freshness: 'month' }, config);
   assert.deepEqual(valid, { query: 'x', count: 3, provider: 'bing', country: 'US', searchLang: 'zh-CN', freshness: 'month' });
 });
@@ -362,4 +364,67 @@ test('搜索服务默认装配：真实 Provider 组合下 Bing 被拦截会回�
   assert.equal(out.attempts[0].status, 429);
   assert.equal(out.attempts[1].ok, true);
   assert.ok(transport.calls.length >= 2);
+});
+
+test('Provider 健壮性：单双引号、大小写、class 顺序、缺标题摘要、坏 URL 与数量限制', async () => {
+  const bingHtml = `<html><body>
+    <LI CLASS='foo B_ALGO bar'><H2><A HREF='https://example.com/one'>标题一 &amp; 测试</A></H2><P>摘要一</P></LI>
+    <li id="x" class="B_ALGO"><h2><a href=https://example.com/two>无摘要</a></h2></li>
+    <li class="b_algo"><h2><a href='https://example.com/three'></a></h2><p>无标题</p></li>
+    <li class="b_algo"><h2><a href="https://example.com/one">重复</a></h2><p>重复摘要</p></li>
+    <li class="b_algo"><h2><a href="mailto:x@example.com">坏链接</a></h2></li>
+  </body></html>`;
+  const bingTransport = fakeTransport(bingHtml);
+  const bing = await createBingProvider().search('q', { count: 10 }, providerCtx(bingTransport));
+  assert.equal(bing.results.length, 3);
+  assert.equal(bing.results[0].title, '标题一 & 测试');
+  assert.equal(bing.results[0].url, 'https://example.com/one');
+  assert.equal(bing.results[1].url, 'https://example.com/two');
+  assert.equal(bing.results[1].snippet, '');
+  assert.equal(bing.results[2].title, '(无标题)');
+  assert.equal(bing.results[2].snippet, '无标题');
+  const limitedBing = await createBingProvider().search('q', { count: 2 }, providerCtx(fakeTransport(bingHtml)));
+  assert.equal(limitedBing.results.length, 2);
+
+  const ddgHtml = `<html><body>
+    <div class="result"><A CLASS='x result__a' HREF='https://example.com/a'>标题一</A><A CLASS='result__snippet extra' HREF='#'>摘要一</A></div>
+    <div class="result"><a class='result__a' href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa">重复</a><a class='result__snippet'>重复摘要</a></div>
+    <div class="result"><a class="result__a" href="https://example.com/b">无摘要</a></div>
+    <div class="result"><a class="result__a" href="javascript:alert(1)">坏链接</a><a class="result__snippet">坏</a></div>
+  </body></html>`;
+  const ddg = createDdgProvider('ddg');
+  const ddgOut = await ddg.search('q', { count: 10 }, providerCtx(fakeTransport(ddgHtml)));
+  assert.equal(ddgOut.results.length, 2);
+  assert.equal(ddgOut.results[0].title, '标题一');
+  assert.equal(ddgOut.results[0].url, 'https://example.com/a');
+  assert.equal(ddgOut.results[1].url, 'https://example.com/b');
+  assert.equal(ddgOut.results[1].snippet, '');
+  const limitedDdg = await ddg.search('q', { count: 1 }, providerCtx(fakeTransport(ddgHtml)));
+  assert.equal(limitedDdg.results.length, 1);
+});
+
+test('工具未知参数拒绝：search/fetch 在校验阶段拒绝，不触达网络或实现', async () => {
+  const calls = [];
+  const app = createApp({
+    config: testConfig(),
+    transport: {},
+    searchService: {
+      providerIds: () => ['bing'],
+      async search(args) { calls.push({ search: args }); return { provider: 'bing', results: [] }; },
+    },
+    fetchImpl: async (url) => { calls.push({ fetch: url }); return { url }; },
+  });
+  await assert.rejects(
+    () => app.callTool('search', { query: 'x', unexpected: 1 }),
+    (error) => error.code === 'SEARCH_UNKNOWN_PARAM',
+  );
+  await assert.rejects(
+    () => app.callTool('fetch', { url: 'https://example.com', maxChars: 500, proxy: 'http://127.0.0.1:1' }),
+    (error) => error.code === 'FETCH_UNKNOWN_PARAM',
+  );
+  await assert.rejects(
+    () => app.callTool('fetch', { url: 'https://example.com', headers: {} }),
+    (error) => error.code === 'FETCH_UNKNOWN_PARAM',
+  );
+  assert.equal(calls.length, 0, '未知参数不得进入 Provider 或网络层');
 });
