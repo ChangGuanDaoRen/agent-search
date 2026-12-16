@@ -32,7 +32,7 @@ const settle = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
 test('协议：initialize 版本协商、ping、tools/list、id 类型与通知不回复', async () => {
   const tools = [{ name: 'search', description: 'x', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true, openWorldHint: true } }];
   const { sent, send } = makeProtocol({ tools });
-  send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
+  send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: legacyInitParams() });
   await waitFor(() => sent.some((m) => m.id === 1));
   assert.equal(sent.find((m) => m.id === 1).result.protocolVersion, '2025-06-18');
   assert.equal(sent.find((m) => m.id === 1).result.serverInfo.name, 'search');
@@ -42,7 +42,7 @@ test('协议：initialize 版本协商、ping、tools/list、id 类型与通知�
   assert.deepEqual(sent.find((m) => m.id === 1).result.capabilities, { tools: { listChanged: false } });
   assert.match(sent.find((m) => m.id === 1).result.instructions, /不可信外部内容/);
 
-  send({ jsonrpc: '2.0', id: 'abc', method: 'initialize', params: { protocolVersion: '1999-01-01' } });
+  send({ jsonrpc: '2.0', id: 'abc', method: 'initialize', params: legacyInitParams({ protocolVersion: '1999-01-01' }) });
   await waitFor(() => sent.some((m) => m.id === 'abc'));
   assert.equal(sent.find((m) => m.id === 'abc').result.protocolVersion, LEGACY_PROTOCOL_VERSIONS[0]);
 
@@ -250,7 +250,7 @@ test('真实 stdio 子进程：初始化/tools/list/错误分类、通知无回�
   });
 
   try {
-    const init = await request('initialize', { protocolVersion: '2025-06-18' });
+    const init = await request('initialize', legacyInitParams());
     assert.equal(init.result.protocolVersion, '2025-06-18');
     assert.equal(init.result.serverInfo.version, '1.1.0');
     const list = await request('tools/list', {});
@@ -341,6 +341,12 @@ const MODERN_META = {
   'io.modelcontextprotocol/clientInfo': { name: 'test-client', version: '1.0.0' },
 };
 const modernParams = (extra = {}) => ({ ...extra, _meta: { ...MODERN_META } });
+const legacyInitParams = (extra = {}) => ({
+  protocolVersion: '2025-06-18',
+  capabilities: {},
+  clientInfo: { name: 'test-client', version: '1.0.0' },
+  ...extra,
+});
 
 test('请求 ID 严格校验：只接受字符串或安全整数，null/小数/非安全整数/对象/数组/布尔都拒绝且不执行', async () => {
   assert.equal(isValidRequestId('abc'), true);
@@ -567,11 +573,10 @@ test('现代协议：tools/list/ping/tools/call 结果包含 resultType=complete
 
   send({ jsonrpc: '2.0', id: 11, method: 'ping', params: modernParams() });
   await waitFor(() => sent.some((m) => m.id === 11));
-  const ping = sent.find((m) => m.id === 11).result;
-  assert.equal(ping.resultType, 'complete');
-  assert.equal(ping._meta['io.modelcontextprotocol/serverInfo'].version, SERVER_VERSION);
-  assert.equal('ttlMs' in ping, false);
-  assert.equal('cacheScope' in ping, false);
+  const ping = sent.find((m) => m.id === 11);
+  assert.equal(ping.error.code, -32601);
+  assert.equal('result' in ping, false);
+  assert.equal('result' in ping, false, '现代 ping 错误响应不得带 result 字段');
 
   send({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: modernParams({ name: 'search', arguments: { query: 'x' } }) });
   await waitFor(() => sent.some((m) => m.id === 12));
@@ -600,7 +605,7 @@ test('现代协议：tools/list/ping/tools/call 结果包含 resultType=complete
 test('新旧协议共存：legacy initialize 不影响现代请求的逐请求版本校验；旧版结果不加入新版字段', async () => {
   let calls = 0;
   const { sent, send } = makeProtocol({ callTool: async () => { calls += 1; return { ok: true }; } });
-  send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
+  send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: legacyInitParams() });
   await waitFor(() => sent.some((m) => m.id === 1));
   const legacyInit = sent.find((m) => m.id === 1).result;
   assert.equal(legacyInit.protocolVersion, '2025-06-18');
@@ -671,7 +676,8 @@ test('真实 stdio 子进程：现代协议 discover/list/ping/工具失败/版�
     assert.equal(list.result.cacheScope, 'private');
 
     const ping = await rawRequest({ jsonrpc: '2.0', id: 102, method: 'ping', params: modernParams() });
-    assert.equal(ping.result.resultType, 'complete');
+    assert.equal(ping.error.code, -32601);
+    assert.equal('result' in ping, false);
 
     const modernCall = await rawRequest({ jsonrpc: '2.0', id: 103, method: 'tools/call', params: modernParams({ name: 'search', arguments: { query: '   ' } }) });
     assert.equal(modernCall.result.resultType, 'complete');
@@ -688,7 +694,7 @@ test('真实 stdio 子进程：现代协议 discover/list/ping/工具失败/版�
     const missingMeta = await rawRequest({ jsonrpc: '2.0', id: 105, method: 'server/discover' });
     assert.equal(missingMeta.error.code, -32602);
 
-    const legacyInit = await rawRequest({ jsonrpc: '2.0', id: 106, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
+    const legacyInit = await rawRequest({ jsonrpc: '2.0', id: 106, method: 'initialize', params: legacyInitParams() });
     assert.equal(legacyInit.result.protocolVersion, '2025-06-18');
     assert.equal('resultType' in legacyInit.result, false);
     const legacyList = await rawRequest({ jsonrpc: '2.0', id: 107, method: 'tools/list' });
@@ -730,7 +736,7 @@ test('旧版 _meta.progressToken：initialize/tools/list/tools/call 均保持旧
 
   send({
     jsonrpc: '2.0', id: 1, method: 'initialize',
-    params: { protocolVersion: '2025-11-25', _meta: { progressToken: 'init-token' } },
+    params: { ...legacyInitParams({ protocolVersion: '2025-11-25' }), _meta: { progressToken: 'init-token' } },
   });
   await waitFor(() => sent.some((m) => m.id === 1));
   const init = sent.find((m) => m.id === 1).result;
@@ -770,7 +776,7 @@ test('旧版 _meta.progressToken：initialize/tools/list/tools/call 均保持旧
   send({
     jsonrpc: '2.0', id: 4, method: 'initialize',
     params: {
-      protocolVersion: '2025-06-18',
+      ...legacyInitParams(),
       _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' },
     },
   });
@@ -778,6 +784,72 @@ test('旧版 _meta.progressToken：initialize/tools/list/tools/call 均保持旧
   const forcedLegacy = sent.find((m) => m.id === 4).result;
   assert.equal(forcedLegacy.protocolVersion, '2025-06-18');
   assert.equal('resultType' in forcedLegacy, false);
+});
+
+test('旧版初始化参数严格校验：必填 protocolVersion/capabilities/clientInfo，未知合法版本仍走协商', async () => {
+  const { sent, send } = makeProtocol({});
+  const badCases = [
+    [1, undefined],
+    [2, {}],
+    [3, { ...legacyInitParams({ protocolVersion: '' }) }],
+    [4, { protocolVersion: '2025-06-18', clientInfo: legacyInitParams().clientInfo }],
+    [5, { ...legacyInitParams({ capabilities: [] }) }],
+    [6, { ...legacyInitParams({ capabilities: 'bad' }) }],
+    [7, { protocolVersion: '2025-06-18', capabilities: {} }],
+    [8, legacyInitParams({ clientInfo: {} })],
+    [9, legacyInitParams({ clientInfo: { name: '', version: '1.0.0' } })],
+    [10, legacyInitParams({ clientInfo: { name: 'x', version: '' } })],
+    [11, legacyInitParams({ clientInfo: [] })],
+  ];
+  for (const [id, params] of badCases) {
+    send({ jsonrpc: '2.0', id, method: 'initialize', ...(params !== undefined ? { params } : {}) });
+    await waitFor(() => sent.some((m) => m.id === id));
+    assert.equal(sent.find((m) => m.id === id).error.code, -32602, String(id));
+  }
+  // 扩展字段不拒绝；未知但格式合法的旧版版本仍按当前策略协商到最新支持旧版
+  send({
+    jsonrpc: '2.0', id: 12, method: 'initialize',
+    params: legacyInitParams({ protocolVersion: '1999-01-01', extension: { any: true } }),
+  });
+  await waitFor(() => sent.some((m) => m.id === 12));
+  const ok = sent.find((m) => m.id === 12).result;
+  assert.equal(ok.protocolVersion, LEGACY_PROTOCOL_VERSIONS[0]);
+  assert.equal('resultType' in ok, false);
+});
+
+test('旧版 ping 正常成功，带 progressToken 也保持旧版成功', async () => {
+  const { sent, send } = makeProtocol({});
+  send({ jsonrpc: '2.0', id: 1, method: 'ping' });
+  await waitFor(() => sent.some((m) => m.id === 1));
+  assert.deepEqual(sent.find((m) => m.id === 1).result, {});
+  send({ jsonrpc: '2.0', id: 2, method: 'ping', params: { _meta: { progressToken: 'legacy-ping-token' } } });
+  await waitFor(() => sent.some((m) => m.id === 2));
+  assert.deepEqual(sent.find((m) => m.id === 2).result, {});
+});
+
+test('现代协议 ping：合法元数据返回 -32601；缺失必需元数据 -32602；不支持版本 -32022', async () => {
+  const { sent, send } = makeProtocol({});
+  send({ jsonrpc: '2.0', id: 1, method: 'ping', params: modernParams() });
+  await waitFor(() => sent.some((m) => m.id === 1));
+  const okPing = sent.find((m) => m.id === 1);
+  assert.equal(okPing.error.code, -32601);
+  assert.equal('result' in okPing, false);
+  assert.equal('resultType' in okPing, false);
+
+  send({ jsonrpc: '2.0', id: 2, method: 'ping', params: { _meta: { 'io.modelcontextprotocol/clientCapabilities': {} } } });
+  await waitFor(() => sent.some((m) => m.id === 2));
+  assert.equal(sent.find((m) => m.id === 2).error.code, -32602);
+  assert.equal('result' in sent.find((m) => m.id === 2), false);
+
+  send({
+    jsonrpc: '2.0', id: 3, method: 'ping',
+    params: { _meta: { ...MODERN_META, 'io.modelcontextprotocol/protocolVersion': '1900-01-01' } },
+  });
+  await waitFor(() => sent.some((m) => m.id === 3));
+  assert.equal(sent.find((m) => m.id === 3).error.code, -32022);
+  assert.deepEqual(sent.find((m) => m.id === 3).error.data, {
+    supported: [MODERN_PROTOCOL_VERSION], requested: '1900-01-01',
+  });
 });
 
 test('现代协议：缺少版本/能力字段、畸形 _meta 与未知现代命名空间字段均拒绝且不执行', async () => {

@@ -162,6 +162,26 @@ export function isValidRequestId(id) {
   return typeof id === 'string' || (typeof id === 'number' && Number.isSafeInteger(id));
 }
 
+/** 旧版 initialize 参数校验：只检查协议要求字段，不混入现代协议 _meta 校验，也不限制扩展字段。 */
+function validateLegacyInitializeParams(params) {
+  if (!isPlainObject(params)) {
+    return { error: { code: -32602, message: 'Invalid params：initialize 需要对象 params' } };
+  }
+  if (typeof params.protocolVersion !== 'string' || params.protocolVersion.trim() === '') {
+    return { error: { code: -32602, message: 'Invalid params：initialize 需要非空字符串 protocolVersion' } };
+  }
+  if (!Object.prototype.hasOwnProperty.call(params, 'capabilities') || !isPlainObject(params.capabilities)) {
+    return { error: { code: -32602, message: 'Invalid params：initialize 需要对象 capabilities' } };
+  }
+  const clientInfo = params.clientInfo;
+  if (!isPlainObject(clientInfo)
+    || typeof clientInfo.name !== 'string' || clientInfo.name.trim() === ''
+    || typeof clientInfo.version !== 'string' || clientInfo.version.trim() === '') {
+    return { error: { code: -32602, message: 'Invalid params：initialize 需要包含非空 name 与 version 的对象 clientInfo' } };
+  }
+  return { ok: true };
+}
+
 function validateModernMeta(params) {
   if (!isPlainObject(params)) {
     return { error: { code: -32602, message: 'Invalid params：现代协议请求必须携带对象 params 与 _meta' } };
@@ -239,7 +259,9 @@ export function createMcpProtocol({
   async function processRequest(message, era, controller) {
     const { method, params } = message;
     if (method === 'initialize') {
-      const want = typeof params?.protocolVersion === 'string' ? params.protocolVersion : '';
+      const initCheck = validateLegacyInitializeParams(params);
+      if (!initCheck.ok) return { __rpcError: initCheck.error };
+      const want = params.protocolVersion;
       const protocolVersion = LEGACY_PROTOCOL_VERSIONS.includes(want)
         ? want
         : LEGACY_PROTOCOL_VERSIONS[0];
@@ -266,7 +288,10 @@ export function createMcpProtocol({
       }, era);
     }
     if (method === 'ping') {
-      return withModernResult({}, era);
+      if (era === 'modern') {
+        return { __rpcError: { code: -32601, message: 'Method not found: ping' } };
+      }
+      return {};
     }
     if (method === 'tools/list') {
       if (era === 'modern') {
