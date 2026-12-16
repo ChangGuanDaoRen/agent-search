@@ -1,0 +1,13 @@
+{
+  "name": "agent-search",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "多 agent 共用的只读网页检索与正文抓取 MCP 服务（零依赖，Node 原生）",
+  "bin": { "agent-search": "./server.mjs" },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test"
+  },
+  "engines": { "node": ">=18" }
+}
