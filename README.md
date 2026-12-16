@@ -1,6 +1,6 @@
 # agent-search
 
-多 Agent 共用的只读网页检索与正文抓取 MCP 服务（stdio，换行分帧 JSON-RPC 2.0）。**v1.0.0** 起作为独立基础设施维护，不依赖 my-agent、pi 或任何第三方 npm 依赖。
+多 Agent 共用的只读网页检索与正文抓取 MCP 服务（stdio，换行分帧 JSON-RPC 2.0）。**v1.1.0** 起作为独立基础设施维护，不依赖 my-agent、pi 或任何第三方 npm 依赖，兼容旧版 `initialize` 握手与 MCP `2026-07-28` 现代协议。
 
 ## 项目定位
 
@@ -31,8 +31,8 @@ agent-search/
 │   │       ├── ddg-lite.mjs
 │   │       └── brave.mjs           可选 Brave LLM Context（需 BRAVE_API_KEY）
 │   └── content/
-│       ├── html.mjs                实体解码、标签处理
-│       └── extract.mjs             正文识别、噪声剔除、fetchPage
+│       ├── html.mjs                实体解码、标签/属性解析
+│       └── extract.mjs             单次扫描栈式解析、解析预算、正文提取、fetchPage
 ├── test/                           离线测试与 fixture（不访问真实公网）
 ├── scripts/check.mjs               语法检查
 └── .github/workflows/test.yml      Node 22/24/26 × Windows/Linux/macOS CI
@@ -130,8 +130,12 @@ Provider 支持矩阵：
 | `SEARCH_IDLE_TIMEOUT_MS` | `6000` | 响应流空闲超时（50–600000 ms） |
 | `SEARCH_DNS_TIMEOUT_MS` | `6000` | DNS 解析超时（50–60000 ms） |
 | `SEARCH_MAX_REDIRECTS` | `5` | 最大重定向次数（0–20），逐跳重新校验 |
-| `SEARCH_MAX_RESPONSE_BYTES` | `5242880` | 普通响应与压缩解压后的字节上限（5 MiB） |
-| `SEARCH_MAX_SEARCH_BYTES` | `2097152` | 搜索/ Provider 响应的字节上限（2 MiB） |
+| `SEARCH_MAX_RESPONSE_BYTES` | `5242880` | 响应解压后的字节上限（5 MiB） |
+| `SEARCH_MAX_SEARCH_BYTES` | `2097152` | 搜索/ Provider 响应解压后的字节上限（2 MiB） |
+| `SEARCH_MAX_WIRE_BYTES` | `8388608` | 原始网络响应字节上限（解压前，8 MiB）；chunked 与压缩输入都按实际流式计数 |
+| `SEARCH_HTML_MAX_TAGS` | `30000` | 单页 HTML 结构解析的最大标签数（含结束标签） |
+| `SEARCH_HTML_MAX_DEPTH` | `128` | HTML 结构解析的最大元素嵌套深度 |
+| `SEARCH_HTML_MAX_NODES` | `60000` | HTML 结构解析的最大节点数（元素与文本节点） |
 | `SEARCH_MAX_URL_LENGTH` | `4096` | URL 长度上限 |
 | `SEARCH_MAX_CONCURRENCY` | `8` | 总并发请求上限（1–100） |
 | `SEARCH_MAX_PROVIDER_CONCURRENCY` | `2` | 单个 Provider 的并发上限（1–100） |
@@ -162,10 +166,11 @@ Brave LLM Context 是搜索上下文接口，**不是指定 URL 的通用抓取�
 
 ## 安全边界
 
-- **URL 与 IP 策略**：只允许 `http`/`https`，拒绝用户名/密码、控制字符、超长 URL。按 IANA 特殊地址登记表用 CIDR 判断，拒绝 IPv4 回环/私网/共享/链路本地/文档/保留/组播等，拒绝 IPv6 回环/未指定/ULA/链路本地/组播/文档/6to4/Teredo/ORCHID 等；IPv4-mapped IPv6 与 NAT64 地址按内嵌 IPv4 再判断，其余 IPv6 只允许 `2000::/3` 全球单播。
+- **URL 与 IP 策略**：只允许 `http`/`https`，拒绝用户名/密码、控制字符、超长 URL。按 IANA 特殊地址登记表用 CIDR 判断，拒绝 IPv4 回环/私网/共享/链路本地/文档/保留/组播等，拒绝 IPv6 回环/未指定/ULA/链路本地/组播/文档/6to4/Teredo/ORCHID 等。`::ffff:0:0/96` 的 IPv4-mapped IPv6 按 IANA `Globally Reachable=False` **整段拒绝**；NAT64 `64:ff9b::/96` 对内嵌 IPv4 执行完整 IPv4 安全判断（私网/回环/链路本地/保留等不能借 NAT64 绕过），`64:ff9b:1::/48` 拒绝；其余 IPv6 只允许 `2000::/3` 全球单播。本策略在 IANA 基础上偏保守，不逐项放行每个特殊地址段的具体例外。
 - **DNS Rebinding 与目标固定**：域名解析取全部 A/AAAA 记录，**任意一条**非公网即整体拒绝；通过 `http`/`https` 的自定义 `lookup` 固定到已验证 IP 建立 TCP 连接，同时保留原始域名的 `Host` 与 TLS SNI/证书校验；HTTP 客户端不会再独立解析域名。每一跳重定向都重新解析、校验并固定目标。
 - **重定向**：仅 301/302/303/307/308，自己处理 `Location`，相对 URL 正常解析，限制最大次数并检测循环；跳转响应体不读取，跳转到内网会在连接前被拒绝。
-- **流式与资源限制**：响应通过流式读取，按解压后的字节数强制上限；支持 gzip/deflate/br 并防压缩炸弹；无 Content-Length 也能限制；未知编码拒绝；设置请求总超时与响应空闲超时；取消信号会销毁底层请求与流。
+- **流式与资源限制**：响应用流式读取并设两层字节上限：解压器之前的原始网络字节受 `SEARCH_MAX_WIRE_BYTES` 限制，解压后的字节受 `SEARCH_MAX_RESPONSE_BYTES` / `SEARCH_MAX_SEARCH_BYTES` 限制；支持 gzip/deflate/br 并防压缩炸弹；无 Content-Length 或错误 Content-Length 都按实际流式计数；Content-Length 只用于提前拒绝；未知编码拒绝；设置请求总超时与响应空闲超时；取消、超时或超限会销毁响应流与解压流并释放并发槽。
+- **HTML 解析资源预算**：正文解析采用单次扫描 + 栈式标签配对，受标签数、嵌套深度、节点数上限约束（默认 30000 / 128 / 60000）；超限时立即停止结构解析并走有界线性降级（`parseLimited=true`），不会反复扫描剩余 HTML 或无限占用 CPU。
 - **并发**：全局并发、单 Provider 并发、等待队列均有上限；队满明确拒绝；取消排队请求会立即释放。
 - **代理**：为实现目标 IP 固定，v1.0 删除了不安全的 curl `-L` 代理兜底。`SEARCH_PROXY` 不再生效，只会输出忽略警告；若所在网络必须走代理，本服务当前无法使用，这是已知限制而不是静默降级。
 - **TLS**：始终使用 Node 默认 CA 与 `rejectUnauthorized: true`，不关闭证书校验。
@@ -178,7 +183,11 @@ Brave LLM Context 是搜索上下文接口，**不是指定 URL 的通用抓取�
 - 保留工具名 `search`、`fetch` 与原有参数 `query`、`count`、`provider`、`url`、`maxChars`。
 - 保留 `search` 返回的 `query`/`provider`/`results`（结果含 `title`/`url`/`snippet`）与 `fetch` 返回的 `url`/`text`/`chars`/`truncated`。
 - 新增字段均为增量：结果增加 `rank`/`publishedAt`/可选 `content`；`search` 增加 `attempts`/`ignoredParams`；`fetch` 增加 `finalUrl`/`title`/`status`/`contentType`/`publishedAt`/`empty`。
-- MCP 协议：支持 `initialize` 版本协商（`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`，未请求支持版本时返回最新版）、`ping`、`tools/list`、`tools/call`、通知不回复、`notifications/cancelled`、请求并发上限、JSON-RPC 错误分类；stdout 只输出 JSON-RPC 行，日志只写 stderr。
+- MCP 协议双兼容：
+  - **旧版握手协议**：`initialize` 版本协商（`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`，未请求支持版本时返回最新旧版）、`notifications/initialized`、`ping`、`tools/list`、`tools/call`、`notifications/cancelled`；旧版结果保持原结构，不强行加入 `resultType`。
+  - **现代协议（`2026-07-28`）**：无握手，每个请求必须在 `params._meta` 中独立携带 `io.modelcontextprotocol/protocolVersion`、`io.modelcontextprotocol/clientCapabilities` 与可选但格式受校验的 `io.modelcontextprotocol/clientInfo`；支持 `server/discover`、`ping`、`tools/list`、`tools/call`、`notifications/cancelled`；普通成功结果（包括工具错误 `isError: true`）包含 `resultType: "complete"` 与 `_meta["io.modelcontextprotocol/serverInfo"]`。`server/discover` 返回 `supportedVersions: ["2026-07-28"]`、仅声明实际实现的 `capabilities.tools`、`instructions` 与缓存信息。不支持的版本返回 `-32022`（`UnsupportedProtocolVersionError`，`data.supported` / `data.requested`）；缺失或格式错误的元数据返回 `-32602` 且不执行请求。
+  - **请求 ID 与并发**：请求 ID 只接受字符串或安全整数；`null`、小数、非安全整数、对象、数组、布尔值一律返回 `-32600` 且不执行。同一 ID 在途重复请求返回 `-32600`，不覆盖记录、不增加执行任务、不绕过并发上限。取消通知只中止任务并标记，槽位在任务真正结束后由 finally 释放；取消的请求不会发送任何响应。服务关闭会向所有在途任务发送取消信号。
+  - `params` 只接受对象（数组/字符串/null 返回 `-32602`）；stdout 只输出合法 JSON-RPC 行，日志统一写 stderr。
 
 ## 安装与启动
 
@@ -226,7 +235,8 @@ npm test        # 离线测试，不访问真实公网
 | `DNS_LOOKUP_FAILED` / `DNS_TIMEOUT` | 域名解析失败、空记录或超时 | 检查域名与网络 |
 | `REDIRECT_LOOP` / `TOO_MANY_REDIRECTS` | 重定向循环或超过上限 | 换来源或检查目标站点 |
 | `REQUEST_TIMEOUT` / `RESPONSE_IDLE_TIMEOUT` | 请求总超时或响应空闲超时 | 调整 `SEARCH_TIMEOUT_MS` / `SEARCH_IDLE_TIMEOUT_MS` |
-| `RESPONSE_TOO_LARGE` | 响应超过字节上限（含解压后） | 页面过大，无法安全读取 |
+| `RESPONSE_TOO_LARGE` | 响应解压后超过字节上限 | 页面过大，无法安全读取 |
+| `RESPONSE_WIRE_TOO_LARGE` | 原始网络字节（解压前）超过上限 | 压缩输入或未压缩响应过大 |
 | `UNSUPPORTED_CONTENT_TYPE` | 非 HTML/文本页面（如 PDF） | 本服务不解析该类型 |
 | `UNSUPPORTED_ENCODING` | 不支持的压缩编码（如 zstd） | 无法安全解码 |
 | `TLS_ERROR` | 证书校验失败 | 不会关闭校验，需站点证书有效 |
@@ -236,6 +246,16 @@ npm test        # 离线测试，不访问真实公网
 | `SEARCH_ALL_PROVIDERS_FAILED` | 所有搜索源失败 | 查看错误里的各 Provider 原因 |
 | `BRAVE_API_KEY_MISSING` / `BRAVE_RATE_LIMITED` | 未配置 Key 或 Brave 429 | 配置/检查 Key 或稍后重试 |
 | `BRAVE_UPSTREAM_ERROR` / `BRAVE_PARSE_FAILED` | Brave 5xx（已有限重试）或响应异常 | 稍后重试或检查 Key/配额 |
+
+## 已知限制
+
+- **代理**：为保证目标 IP 固定，本版本不支持代理；`SEARCH_PROXY` 仅产生忽略警告。所在网络必须走代理时本服务不适用。
+- **HTML 提取**：零依赖启发式无法达到浏览器 DOM/Readability 水平，复杂或纯 JS 渲染页面可能提取偏少/为空；结构解析达到标签/深度/节点预算时会标记线性降级（不保证完整提取）。不保证所有页面成功。
+- **Brave 与搜索 Provider**：Brave 的参数/响应/重试/脱敏由假传输测试覆盖，未使用真实付费 Key 做线上请求；Bing/DuckDuckGo 解析由固定 fixture 测试，真实页面改版会返回 `PROVIDER_PARSE_FAILED` 并回退，需要持续维护解析器。
+- **现代 MCP 能力**：本服务只实现 `server/discover`、`ping`、`tools/list`、`tools/call` 与取消通知；不声明 resources/prompts/elicitation/sampling/subscriptions，不实现 `input_required` 多轮交互；只支持 stdio 传输。
+- **压缩编码**：支持 gzip/deflate/br；zstd 等未知编码明确拒绝。
+- **TLS**：使用 Node 默认 CA 与证书校验，不支持自定义 CA；证书无效报 `TLS_ERROR`。
+- **测试证书**：`test/fixtures/localhost-*.pem` 只用于本地 TLS 校验测试，不是生产凭据。
 
 ## 更新与卸载
 
@@ -247,6 +267,6 @@ npm test        # 离线测试，不访问真实公网
 | 项 | 值 |
 |---|---|
 | 来源 | 自研；2026-12-16 从 `C:\tools\my-agent` 外置为独立项目 |
-| 版本 | 1.0.0（Node.js >= 22，零第三方依赖） |
+| 版本 | 1.1.0（Node.js >= 22，零第三方依赖） |
 | 许可证 | 未声明许可证；对外复用前先加明确许可证 |
 | 仓库 | https://github.com/ChangGuanDaoRen/agent-search |
