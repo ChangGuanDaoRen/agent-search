@@ -1,0 +1,146 @@
+// 正文提取与 fetch 工具返回结构：Unicode 实体、噪声剔除、正文识别、截断与来源字段。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { decodeHtmlEntities, truncateByCodePoints, stripTags } from '../src/content/html.mjs';
+import { extractReadable, fetchPage } from '../src/content/extract.mjs';
+import { decodeBuffer } from '../src/network/body.mjs';
+import { fixture, testConfig, startHttpServer, localTransport } from './helpers.mjs';
+
+test('HTML 实体：十进制/十六进制/非 BMP 与常见命名实体正确解码，且不二次解码', () => {
+  assert.equal(decodeHtmlEntities('&amp; &lt; &gt; &quot; &apos; &nbsp;'), '& < > " \' \u00a0');
+  assert.equal(decodeHtmlEntities('&#20013;&#25991;'), '中文');
+  assert.equal(decodeHtmlEntities('&#x4E2D;&#x6587; &#X1F680;'), '中文 🚀');
+  assert.equal(decodeHtmlEntities('&#x1F600; 𠀀'), '😀 𠀀');
+  assert.equal(decodeHtmlEntities('&#x110000; &#0; &#xD800;'), '\ufffd \ufffd \ufffd');
+  assert.equal(decodeHtmlEntities('&amp;amp;'), '&amp;');
+  assert.equal(decodeHtmlEntities('&unknown;'), '&unknown;');
+  assert.equal(stripTags('<p>你好&nbsp;<b>世界</b></p><script>x</script>'), '你好 世界');
+});
+
+test('decodeBuffer：UTF-8 BOM、UTF-16 BOM、Content-Type charset 与 meta charset', () => {
+  assert.equal(decodeBuffer(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('中文', 'utf8')]), 'text/html'), '中文');
+  assert.equal(decodeBuffer(Buffer.from('\ufeffhello', 'utf16le'), 'text/html'), 'hello');
+  assert.equal(decodeBuffer(Buffer.from([0x63, 0x61, 0x66, 0xe9]), 'text/html; charset=iso-8859-1'), 'café');
+  const gbkMeta = Buffer.concat([Buffer.from('<meta charset="utf-8">', 'ascii'), Buffer.from('中文', 'utf8')]);
+  assert.match(decodeBuffer(gbkMeta, 'text/html'), /中文/);
+});
+
+test('extractReadable：优先 article，剔除 script/style/nav/footer/aside/广告/评论，保留列表表格与链接文本', () => {
+  const out = extractReadable(fixture('article.html'));
+  assert.equal(out.title, '示例文章 & 标题');
+  assert.equal(out.publishedAt, '2026-05-01T08:30:00.000Z');
+  assert.equal(out.empty, false);
+  for (const expected of [
+    '文章主标题',
+    '第一段中文内容，包含实体 & 和十六进制 🚀 与非 BMP 字符：𠀀。',
+    '第二段 English text with <tags> and 中文 entities.',
+    '- 列表项一',
+    '- 列表项二',
+    '列A 列B',
+    '值1 值2',
+    '链接文本保留',
+  ]) {
+    assert.ok(out.text.includes(expected), `缺少：${expected}\n实际：${out.text}`);
+  }
+  for (const forbidden of ['脚本里的假正文', '.x { color: red; }', '导航栏不应出现', '侧边栏广告', '评论区不应出现', '侧栏无关内容', '页脚版权信息']) {
+    assert.equal(out.text.includes(forbidden), false, `不应出现：${forbidden}`);
+  }
+});
+
+test('extractReadable：main 容器、h1 标题回退、无效日期不编造、空页面明确标记', () => {
+  const main = extractReadable('<html><body><main><p>正文段落一</p><p>正文段落二</p></main></body></html>');
+  assert.match(main.text, /正文段落一\n\n正文段落二/);
+
+  const h1 = extractReadable('<html><head><title>  </title></head><body><h1>只有 H1 标题</h1><p>内容</p></body></html>');
+  assert.equal(h1.title, '只有 H1 标题');
+
+  const invalidDate = extractReadable('<html><head><meta name="pubdate" content="not-a-date"></head><body><article>正文</article></body></html>');
+  assert.equal(invalidDate.publishedAt, null);
+
+  const empty = extractReadable('<html><head><title>空</title></head><body><script>no</script></body></html>');
+  assert.equal(empty.empty, true);
+  assert.equal(empty.text, '');
+});
+
+test('truncateByCodePoints：chars 是完整提取字符数，截断不切半个非 BMP 字符', () => {
+  const text = 'ab😀中文';
+  const full = truncateByCodePoints(text, 100);
+  assert.deepEqual(full, { text, chars: 5, truncated: false });
+  const cut = truncateByCodePoints(text, 3);
+  assert.equal(cut.chars, 5);
+  assert.equal(cut.truncated, true);
+  assert.equal(cut.text, 'ab😀');
+  assert.equal(cut.text.includes('\ufffd'), false);
+});
+
+test('fetchPage：保留兼容字段并新增 finalUrl/title/status/contentType/publishedAt；chars 与 truncated 准确', async () => {
+  const html = fixture('article.html').replace('</article>', `<p>${'很长的段落'.repeat(50)}</p></article>`);
+  const config = testConfig();
+  const transport = {
+    async request(url) {
+      return {
+        statusCode: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+        contentType: 'text/html; charset=utf-8',
+        body: Buffer.from(html, 'utf8'),
+        finalUrl: url.replace('/redirect', '/article'),
+      };
+    },
+  };
+  const full = await fetchPage('https://example.com/redirect', { transport, config, maxChars: 40000 });
+  assert.equal(full.url, 'https://example.com/redirect');
+  assert.equal(full.finalUrl, 'https://example.com/article');
+  assert.equal(full.status, 200);
+  assert.equal(full.contentType, 'text/html');
+  assert.equal(full.title, '示例文章 & 标题');
+  assert.equal(full.publishedAt, '2026-05-01T08:30:00.000Z');
+  assert.equal(full.truncated, false);
+  assert.equal(full.chars, [...full.text].length);
+  assert.ok(full.chars > 60);
+
+  const short = await fetchPage('https://example.com/redirect', { transport, config, maxChars: 200 });
+  assert.equal(short.chars, full.chars);
+  assert.equal(short.truncated, true);
+  assert.equal([...short.text].length, 200);
+  assert.equal(short.text.includes('\ufffd'), false);
+});
+
+test('fetchPage：真实本地 HTTP 重定向、text/plain、空页面与非 HTML 拒绝', async (t) => {
+  const html = fixture('article.html');
+  const service = await startHttpServer((req, res) => {
+    if (req.url === '/redirect') { res.writeHead(302, { location: '/article' }); res.end(); return; }
+    if (req.url === '/article') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(html); return; }
+    if (req.url === '/plain') { res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }); res.end('第一行\n第二行'); return; }
+    if (req.url === '/empty') { res.writeHead(200, { 'content-type': 'text/html' }); res.end('<html><body></body></html>'); return; }
+    if (req.url === '/pdf') { res.writeHead(200, { 'content-type': 'application/pdf' }); res.end('%PDF'); return; }
+    res.writeHead(404); res.end();
+  });
+  t.after(() => service.close());
+  const config = testConfig();
+  const transport = localTransport(config);
+  const base = `http://public.invalid:${service.port}`;
+
+  const redirected = await fetchPage(`${base}/redirect`, { transport, config });
+  assert.equal(redirected.url, `${base}/redirect`);
+  assert.equal(redirected.finalUrl, `${base}/article`);
+  assert.equal(redirected.status, 200);
+  assert.equal(redirected.title, '示例文章 & 标题');
+  assert.match(redirected.text, /第一段中文内容/);
+  assert.equal(redirected.truncated, false);
+
+  const plain = await fetchPage(`${base}/plain`, { transport, config });
+  assert.equal(plain.contentType, 'text/plain');
+  assert.equal(plain.title, '');
+  assert.equal(plain.text, '第一行\n第二行');
+
+  const empty = await fetchPage(`${base}/empty`, { transport, config });
+  assert.equal(empty.text, '');
+  assert.equal(empty.chars, 0);
+  assert.equal(empty.truncated, false);
+  assert.equal(empty.empty, true);
+
+  await assert.rejects(
+    () => fetchPage(`${base}/pdf`, { transport, config }),
+    (error) => error.code === 'UNSUPPORTED_CONTENT_TYPE',
+  );
+});

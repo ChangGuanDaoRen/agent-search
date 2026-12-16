@@ -1,88 +1,365 @@
-// 内网地址判定、URL 白名单与真实 MCP 子进程协议。
+// 搜索 Provider、结果规范化、回退策略与 Brave 可选 Provider（全部本地假传输，不访问公网）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import readline from 'node:readline';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { isPrivateAddress, assertPublicUrl } from '../server.mjs';
+import { AppError } from '../src/errors.mjs';
+import { testConfig, fixture } from './helpers.mjs';
+import { normalizeResultUrl, normalizeSearchResults } from '../src/search/normalize.mjs';
+import { createBingProvider, parseBingHtml } from '../src/search/providers/bing.mjs';
+import { createDdgProvider } from '../src/search/providers/ddg.mjs';
+import { createDdgLiteProvider } from '../src/search/providers/ddg-lite.mjs';
+import { createBraveProvider, extractBraveItems } from '../src/search/providers/brave.mjs';
+import { createSearchService, validateSearchOptions } from '../src/search/index.mjs';
 
-const SERVER = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'server.mjs');
+function fakeTransport(html, { contentType = 'text/html; charset=utf-8', status = 200 } = {}) {
+  const calls = [];
+  return {
+    calls,
+    async request(url, options) {
+      calls.push({ url: String(url), options });
+      return {
+        statusCode: status,
+        headers: { 'content-type': contentType },
+        contentType,
+        body: Buffer.isBuffer(html) ? html : Buffer.from(html, 'utf8'),
+        finalUrl: String(url),
+      };
+    },
+  };
+}
 
-test('isPrivateAddress：回环、私网、链路本地、IPv6 私有与映射地址都算私有', () => {
-  for (const address of [
-    '127.0.0.1', '10.1.2.3', '172.16.0.1', '172.31.255.254', '192.168.1.1',
-    '169.254.169.254', '0.0.0.0', '224.0.0.1', '255.255.255.255',
-    '::1', '::', 'fe80::1', 'fc00::1', 'fd12::1', '::ffff:127.0.0.1',
-  ]) {
-    assert.equal(isPrivateAddress(address), true, address);
-  }
-  for (const address of ['8.8.8.8', '1.1.1.1', '93.184.216.34', '2001:4860:4860::8888']) {
-    assert.equal(isPrivateAddress(address), false, address);
-  }
+function providerCtx(transport, config = testConfig(), extra = {}) {
+  return { config, transport, signal: null, logger: () => {}, ...extra };
+}
+
+test('结果规范化：URL 去片段/拒绝非法协议与凭据、去重、排名与摘要清洗', () => {
+  assert.equal(normalizeResultUrl(' https://Example.com/a#x '), 'https://example.com/a');
+  assert.equal(normalizeResultUrl('javascript:alert(1)'), null);
+  assert.equal(normalizeResultUrl('https://user:pass@example.com/'), null);
+  assert.equal(normalizeResultUrl('/relative', 'https://example.com/base/'), 'https://example.com/relative');
+  const results = normalizeSearchResults([
+    { title: '  A  ', url: 'https://example.com/a#one', snippet: ' s1 ', publishedAt: null },
+    { title: 'dup', url: 'https://example.com/a#two', snippet: 'dup' },
+    { title: '', url: 'https://example.com/b', snippet: '', publishedAt: '2026-01-01' },
+    { title: 'bad', url: 'javascript:alert(1)' },
+  ], { count: 10 });
+  assert.equal(results.length, 2);
+  assert.deepEqual(results[0], {
+    title: 'A', url: 'https://example.com/a', snippet: 's1', publishedAt: null, rank: 1,
+  });
+  assert.equal(results[1].title, '(无标题)');
+  assert.equal(results[1].rank, 2);
+  assert.equal(results[1].publishedAt, '2026-01-01');
+  assert.equal(normalizeSearchResults([{ title: 'x', url: 'https://example.com/a' }, { title: 'y', url: 'https://example.com/b' }], { count: 1 }).length, 1);
 });
 
-test('assertPublicUrl：拒绝非 http(s)、带凭据与内网/本机字面地址', async () => {
-  const bad = [
-    ['not a url', /URL 不合法/],
-    ['file:///C:/Windows/win.ini', /只允许 http 或 https/],
-    ['ftp://example.com/a', /只允许 http 或 https/],
-    ['http://user:pass@example.com/', /不要带用户名或密码/],
-    ['http://127.0.0.1:8790/api/state', /拒绝访问内网或本机地址/],
-    ['http://10.0.0.1/', /拒绝访问内网或本机地址/],
-    ['http://172.16.1.1/', /拒绝访问内网或本机地址/],
-    ['http://192.168.1.1/', /拒绝访问内网或本机地址/],
-    ['http://169.254.169.254/latest/meta-data', /拒绝访问内网或本机地址/],
-    ['http://[::1]/', /拒绝访问内网或本机地址/],
-  ];
-  for (const [url, pattern] of bad) {
-    await assert.rejects(() => assertPublicUrl(url), pattern, url);
-  }
+test('Bing：HTML fixture 解析、实体解码、URL 规范化、去重与数量限制', async () => {
+  const transport = fakeTransport(fixture('bing.html'));
+  const provider = createBingProvider();
+  const out = await provider.search('测试 搜索', { count: 8 }, providerCtx(transport));
+  assert.equal(out.provider, 'bing');
+  assert.equal(out.results.length, 2);
+  assert.equal(out.results[0].title, '标题 & 中文');
+  assert.equal(out.results[0].url, 'https://example.com/a');
+  assert.equal(out.results[0].snippet, '摘要一 😀 重点');
+  assert.equal(out.results[0].rank, 1);
+  assert.equal(out.results[1].url, 'https://example.com/b');
+  assert.equal(out.results[1].rank, 2);
+  const reqUrl = new URL(transport.calls[0].url);
+  assert.equal(reqUrl.hostname, 'cn.bing.com');
+  assert.equal(reqUrl.searchParams.get('q'), '测试 搜索');
+  assert.equal(reqUrl.searchParams.get('count'), '8');
+
+  const limited = await provider.search('测试', { count: 1 }, providerCtx(transport));
+  assert.equal(limited.results.length, 1);
 });
 
-test('MCP：initialize、tools/list 与失败调用走真实子进程', async () => {
-  const child = spawn(process.execPath, [SERVER], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-  const rl = readline.createInterface({ input: child.stdout });
-  const pending = new Map();
-  let id = 0;
-  rl.on('line', (line) => {
-    let msg;
-    try { msg = JSON.parse(line); } catch { return; }
-    const waiter = pending.get(msg.id);
-    if (waiter) { pending.delete(msg.id); waiter(msg); }
+test('Bing：区分验证码、解析失败与真正无结果；不支持的 freshness 明确记录', async () => {
+  const provider = createBingProvider();
+  await assert.rejects(
+    () => provider.search('q', { count: 8 }, providerCtx(fakeTransport('<html>verify you are human captcha</html>'))),
+    (error) => error.code === 'PROVIDER_BLOCKED',
+  );
+  await assert.rejects(
+    () => provider.search('q', { count: 8 }, providerCtx(fakeTransport('<html><body>random page</body></html>'))),
+    (error) => error.code === 'PROVIDER_PARSE_FAILED',
+  );
+  const empty = await provider.search('q', { count: 8 }, providerCtx(fakeTransport('<html><body><div class="b_no">There are no results</div></body></html>')));
+  assert.equal(empty.results.length, 0);
+  assert.equal(empty.recognizedEmpty, true);
+
+  const freshTransport = fakeTransport(fixture('bing.html'));
+  const withFresh = await provider.search('q', { count: 8, freshness: 'day', country: 'US', searchLang: 'en-US' }, providerCtx(freshTransport));
+  assert.deepEqual(withFresh.ignoredParams, ['freshness']);
+  const url = new URL(freshTransport.calls[0].url);
+  assert.equal(url.searchParams.get('cc'), 'US');
+  assert.equal(url.searchParams.get('setlang'), 'en-US');
+});
+
+test('DuckDuckGo HTML / Lite：uddg 只解码一次、实体与非 BMP 解码、去重、参数映射', async () => {
+  const transport = fakeTransport(fixture('ddg.html'));
+  const ddg = createDdgProvider('ddg');
+  const out = await ddg.search('q', { count: 8, country: 'US', searchLang: 'zh-CN', freshness: 'week' }, providerCtx(transport));
+  assert.equal(out.results.length, 2);
+  assert.equal(out.results[0].title, 'DDG 标题 & 测试');
+  assert.equal(out.results[0].url, 'https://example.com/a%2Fb', 'uddg 不能二次解码成 /');
+  assert.equal(out.results[0].snippet, 'DDG 摘要 📖');
+  assert.equal(out.results[1].url, 'https://example.org/direct');
+  const url = new URL(transport.calls[0].url);
+  assert.equal(url.hostname, 'html.duckduckgo.com');
+  assert.equal(url.searchParams.get('kl'), 'us-zh');
+  assert.equal(url.searchParams.get('df'), 'w');
+
+  const liteTransport = fakeTransport(fixture('ddg-lite.html'));
+  const lite = createDdgLiteProvider();
+  const liteOut = await lite.search('q', { count: 8 }, providerCtx(liteTransport));
+  assert.equal(liteOut.results.length, 1);
+  assert.equal(liteOut.results[0].title, 'Lite 标题');
+  assert.equal(liteOut.results[0].url, 'https://example.net/x?q=1');
+  assert.equal(new URL(liteTransport.calls[0].url).hostname, 'lite.duckduckgo.com');
+});
+
+test('DuckDuckGo：验证码/反爬、解析失败与无结果分开分类', async () => {
+  const ddg = createDdgProvider('ddg');
+  await assert.rejects(
+    () => ddg.search('q', { count: 8 }, providerCtx(fakeTransport('<html><body class="anomaly">challenge</body></html>'))),
+    (error) => error.code === 'PROVIDER_BLOCKED',
+  );
+  await assert.rejects(
+    () => ddg.search('q', { count: 8 }, providerCtx(fakeTransport('<html><body>nothing here</body></html>'))),
+    (error) => error.code === 'PROVIDER_PARSE_FAILED',
+  );
+  const empty = await ddg.search('q', { count: 8 }, providerCtx(fakeTransport('<html><body><div class="no-results">No results</div></body></html>')));
+  assert.equal(empty.results.length, 0);
+  assert.equal(empty.recognizedEmpty, true);
+});
+
+test('搜索服务：有序回退时保留失败原因；全部失败汇总；空结果与显式 Provider 处理', async () => {
+  const config = testConfig();
+  const results = [{ title: 'ok', url: 'https://example.com/a', snippet: 's', publishedAt: null, rank: 1 }];
+  const failed = {
+    id: 'bing',
+    async search() { throw new AppError('PROVIDER_BLOCKED', 'Bing 被拦截', { provider: 'bing', status: 403 }); },
+  };
+  const okProvider = {
+    id: 'ddg',
+    async search() { return { provider: 'ddg', results, ignoredParams: [] }; },
+  };
+  const service = createSearchService({ config, transport: {}, providers: [failed, okProvider] });
+  const out = await service.search({ query: 'q', count: 5 });
+  assert.equal(out.provider, 'ddg');
+  assert.equal(out.results.length, 1);
+  assert.equal(out.attempts[0].provider, 'bing');
+  assert.equal(out.attempts[0].ok, false);
+  assert.equal(out.attempts[0].code, 'PROVIDER_BLOCKED');
+  assert.equal(out.attempts[0].status, 403);
+  assert.equal(out.attempts[1].ok, true);
+
+  const allFail = createSearchService({
+    config,
+    transport: {},
+    providers: [
+      failed,
+      { id: 'ddg', async search() { throw new AppError('PROVIDER_PARSE_FAILED', '结构变了', { provider: 'ddg' }); } },
+    ],
   });
-  const request = (method, params) => new Promise((resolve, reject) => {
-    const current = ++id;
-    const timer = setTimeout(() => { pending.delete(current); reject(new Error('超时：' + method)); }, 8000);
-    pending.set(current, (msg) => { clearTimeout(timer); resolve(msg); });
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: current, method, params })}\n`);
+  await assert.rejects(
+    () => allFail.search({ query: 'q' }),
+    (error) => error.code === 'SEARCH_ALL_PROVIDERS_FAILED'
+      && /bing/.test(error.message) && /ddg/.test(error.message)
+      && /PROVIDER_BLOCKED/.test(error.message) && /结构变了/.test(error.message)
+      && error.details.attempts.length === 2,
+  );
+
+  const emptyThenOk = createSearchService({
+    config,
+    transport: {},
+    providers: [
+      { id: 'bing', async search() { return { provider: 'bing', results: [], recognizedEmpty: true }; } },
+      okProvider,
+    ],
   });
-  try {
-    const init = await request('initialize', { protocolVersion: '2024-11-05' });
-    assert.equal(init.result.serverInfo.name, 'search');
-    const list = await request('tools/list', {});
-    assert.deepEqual(list.result.tools.map((tool) => tool.name).sort(), ['fetch', 'search']);
+  const fallback = await emptyThenOk.search({ query: 'q' });
+  assert.equal(fallback.provider, 'ddg');
+  assert.equal(fallback.results.length, 1);
+  assert.equal(fallback.attempts[0].results, 0);
 
-    const badFetch = await request('tools/call', { name: 'fetch', arguments: { url: 'file:///etc/passwd' } });
-    assert.equal(badFetch.result.isError, true);
-    assert.match(badFetch.result.content[0].text, /FETCH_BAD_URL/);
+  const allEmpty = createSearchService({
+    config,
+    transport: {},
+    providers: [
+      { id: 'bing', async search() { return { provider: 'bing', results: [], recognizedEmpty: true }; } },
+      { id: 'ddg', async search() { return { provider: 'ddg', results: [], recognizedEmpty: true }; } },
+    ],
+  });
+  const empty = await allEmpty.search({ query: 'q' });
+  assert.equal(empty.provider, 'ddg');
+  assert.deepEqual(empty.results, []);
+  assert.equal(empty.attempts.length, 2);
 
-    const emptySearch = await request('tools/call', { name: 'search', arguments: { query: '   ' } });
-    assert.equal(emptySearch.result.isError, true);
-    assert.match(emptySearch.result.content[0].text, /SEARCH_NO_QUERY/);
+  const explicit = createSearchService({ config, transport: {}, providers: [okProvider] });
+  await assert.rejects(() => explicit.search({ query: 'q', provider: 'bing' }), (error) => error.code === 'UNKNOWN_PROVIDER');
+  await assert.rejects(() => createSearchService({ config, transport: {}, providers: [okProvider] }).search({ query: 'q', provider: 'brave' }), (error) => error.code === 'BRAVE_API_KEY_MISSING');
+});
 
-    const unknown = await request('tools/call', { name: 'nope', arguments: {} });
-    assert.equal(unknown.result.isError, true);
-    assert.match(unknown.result.content[0].text, /UNKNOWN_TOOL/);
-  } finally {
-    rl.close();
-    try { child.stdin.end(); } catch { /* 已退出 */ }
-    try { child.kill(); } catch { /* 已退出 */ }
-    if (child.exitCode === null) {
-      await Promise.race([
-        new Promise((resolve) => child.once('exit', resolve)),
-        new Promise((resolve) => setTimeout(resolve, 1000)),
-      ]);
-    }
-  }
+test('搜索参数严格校验：query/count/country/searchLang/freshness', () => {
+  const config = testConfig();
+  assert.equal(validateSearchOptions({ query: '  hi  ' }, config).query, 'hi');
+  assert.throws(() => validateSearchOptions({ query: '   ' }, config), (error) => error.code === 'SEARCH_NO_QUERY');
+  assert.throws(() => validateSearchOptions({ query: 'x'.repeat(501) }, config), (error) => error.code === 'SEARCH_QUERY_TOO_LONG');
+  assert.throws(() => validateSearchOptions({ query: 'x', count: 0 }, config), (error) => error.code === 'SEARCH_INVALID_COUNT');
+  assert.throws(() => validateSearchOptions({ query: 'x', count: 21 }, config), (error) => error.code === 'SEARCH_INVALID_COUNT');
+  assert.throws(() => validateSearchOptions({ query: 'x', count: 1.5 }, config), (error) => error.code === 'SEARCH_INVALID_COUNT');
+  assert.throws(() => validateSearchOptions({ query: 'x', country: 'USA' }, config), (error) => error.code === 'SEARCH_INVALID_COUNTRY');
+  assert.throws(() => validateSearchOptions({ query: 'x', searchLang: 'zh_CN!' }, config), (error) => error.code === 'SEARCH_INVALID_LANG');
+  assert.throws(() => validateSearchOptions({ query: 'x', freshness: 'hour' }, config), (error) => error.code === 'SEARCH_INVALID_FRESHNESS');
+  const valid = validateSearchOptions({ query: 'x', count: 3, provider: 'bing', country: 'us', searchLang: 'zh-CN', freshness: 'month' }, config);
+  assert.deepEqual(valid, { query: 'x', count: 3, provider: 'bing', country: 'US', searchLang: 'zh-CN', freshness: 'month' });
+});
+
+test('Brave 可选 Provider：未配置 Key 不注册、不发请求；配置后只走明确参数与请求头', async () => {
+  const noKeyConfig = testConfig();
+  assert.equal(noKeyConfig.braveEnabled, false);
+  const noKeyTransport = fakeTransport('{}', { contentType: 'application/json' });
+  const noKeyService = createSearchService({ config: noKeyConfig, transport: noKeyTransport });
+  assert.deepEqual(noKeyService.providerIds(), ['bing', 'ddg', 'ddg-lite']);
+  await assert.rejects(() => noKeyService.search({ query: 'q', provider: 'brave' }), (error) => error.code === 'BRAVE_API_KEY_MISSING');
+  assert.equal(noKeyTransport.calls.length, 0);
+
+  const secretKey = 'fake-brave-key-1234567890';
+  const config = testConfig({
+    BRAVE_API_KEY: secretKey,
+    SEARCH_BRAVE_CONTEXT_THRESHOLD_MODE: 'strict',
+    SEARCH_BRAVE_MAX_TOKENS: '2048',
+  });
+  assert.equal(config.braveEnabled, true);
+  assert.equal(JSON.stringify(config).includes(secretKey), false, '配置序列化不能带出 Key');
+  const transport = fakeTransport(JSON.stringify({
+    grounding: {
+      generic: [{
+        url: 'https://example.com/brave',
+        title: 'Brave 来源',
+        snippet: '摘要',
+        text: '提取的长上下文正文片段',
+        page_age: '2026-05-01',
+      }],
+    },
+  }), { contentType: 'application/json' });
+  const logs = [];
+  const service = createSearchService({ config, transport, logger: (line) => logs.push(line) });
+  assert.deepEqual(service.providerIds(), ['bing', 'ddg', 'ddg-lite', 'brave']);
+  const out = await service.search({
+    query: 'brave test', count: 2, provider: 'brave', country: 'US', searchLang: 'zh-CN', freshness: 'day',
+  });
+  assert.equal(out.provider, 'brave');
+  assert.equal(out.results.length, 1);
+  assert.equal(out.results[0].title, 'Brave 来源');
+  assert.equal(out.results[0].url, 'https://example.com/brave');
+  assert.equal(out.results[0].snippet, '摘要');
+  assert.equal(out.results[0].content, '提取的长上下文正文片段');
+  assert.equal(out.results[0].publishedAt, '2026-05-01');
+  assert.equal(out.results[0].rank, 1);
+
+  const req = transport.calls[0];
+  const url = new URL(req.url);
+  assert.equal(url.origin + url.pathname, 'https://api.search.brave.com/res/v1/llm/context');
+  assert.equal(url.searchParams.get('q'), 'brave test');
+  assert.equal(url.searchParams.get('country'), 'US');
+  assert.equal(url.searchParams.get('search_lang'), 'zh-CN');
+  assert.equal(url.searchParams.get('freshness'), 'pd');
+  assert.equal(url.searchParams.get('maximum_number_of_urls'), '2');
+  assert.equal(url.searchParams.get('maximum_number_of_tokens'), '2048');
+  assert.equal(url.searchParams.get('context_threshold_mode'), 'strict');
+  assert.equal(req.options.headers['x-subscription-token'], secretKey);
+  assert.equal(logs.join('\n').includes(secretKey), false);
+});
+
+test('Brave：429 不重试；5xx 有限指数退避；解析失败分类；日志不含 Key', async () => {
+  const secretKey = 'fake-brave-key-abcdefghijk';
+  const config = testConfig({ BRAVE_API_KEY: secretKey, SEARCH_BRAVE_RETRY_BASE_MS: '1', SEARCH_BRAVE_MAX_RETRIES: '2' });
+  const provider = createBraveProvider({ sleep: async () => {} });
+  const makeLogs = () => [];
+  const ctxOf = (transport, logs) => ({ config, transport, signal: null, logger: (line) => logs.push(line) });
+
+  let calls = 0;
+  const rateLimited = { async request() { calls += 1; throw new AppError('HTTP_ERROR', 'HTTP 429', { status: 429, retryable: true }); } };
+  const logs429 = makeLogs();
+  await assert.rejects(
+    () => provider.search('q', { count: 3 }, ctxOf(rateLimited, logs429)),
+    (error) => error.code === 'BRAVE_RATE_LIMITED' && error.status === 429,
+  );
+  assert.equal(calls, 1, '429 不能重试');
+  assert.equal(logs429.join('\n').includes(secretKey), false);
+
+  let seqCalls = 0;
+  const sequence = {
+    async request() {
+      seqCalls += 1;
+      if (seqCalls < 3) throw new AppError('HTTP_ERROR', 'HTTP 503', { status: 503, retryable: true });
+      return {
+        statusCode: 200, headers: { 'content-type': 'application/json' }, contentType: 'application/json',
+        body: Buffer.from(JSON.stringify({ results: [{ url: 'https://example.com/ok', title: 'ok', snippet: 's' }] }), 'utf8'),
+        finalUrl: 'https://api.search.brave.com/res/v1/llm/context',
+      };
+    },
+  };
+  const logs503 = makeLogs();
+  const out = await provider.search('q', { count: 3 }, ctxOf(sequence, logs503));
+  assert.equal(seqCalls, 3, '5xx 应有限重试');
+  assert.equal(out.results.length, 1);
+  assert.equal(logs503.length, 3);
+  assert.match(logs503[0], /brave 请求 #1 失败/);
+  assert.equal(logs503.join('\n').includes(secretKey), false);
+
+  const exhausted = {
+    async request() { return Promise.reject(new AppError('HTTP_ERROR', 'HTTP 502', { status: 502, retryable: true })); },
+  };
+  await assert.rejects(
+    () => provider.search('q', { count: 3 }, ctxOf(exhausted, makeLogs())),
+    (error) => error.code === 'BRAVE_UPSTREAM_ERROR' && error.status === 502,
+  );
+
+  const badJson = fakeTransport('not json', { contentType: 'application/json' });
+  await assert.rejects(
+    () => provider.search('q', { count: 3 }, ctxOf(badJson, makeLogs())),
+    (error) => error.code === 'BRAVE_PARSE_FAILED',
+  );
+
+  const items = extractBraveItems({
+    grounding: { generic: [{ url: 'https://example.com/a', title: 't', text: 'abc', snippet: '' }] },
+  });
+  assert.deepEqual(items[0], {
+    title: 't', url: 'https://example.com/a', snippet: 'abc', publishedAt: null, content: 'abc',
+  });
+});
+
+test('parseBingHtml：坏链接被跳过，没有可解析结果时返回空数组', () => {
+  assert.deepEqual(parseBingHtml('<html><body>empty</body></html>'), []);
+});
+
+test('搜索服务默认装配：真实 Provider 组合下 Bing 被拦截会回退到 DuckDuckGo 并保留失败原因', async () => {
+  const transport = {
+    calls: [],
+    async request(url, options) {
+      this.calls.push(String(url));
+      if (String(url).includes('bing.com')) {
+        throw new AppError('HTTP_ERROR', 'HTTP 429', { status: 429, retryable: true });
+      }
+      if (String(url).includes('html.duckduckgo.com')) {
+        return {
+          statusCode: 200, headers: { 'content-type': 'text/html; charset=utf-8' },
+          contentType: 'text/html; charset=utf-8', body: Buffer.from(fixture('ddg.html'), 'utf8'), finalUrl: String(url),
+        };
+      }
+      throw new Error('unexpected url ' + url);
+    },
+  };
+  const service = createSearchService({ config: testConfig(), transport });
+  const out = await service.search({ query: 'q', count: 2 });
+  assert.equal(out.provider, 'ddg');
+  assert.equal(out.results.length, 2);
+  assert.equal(out.attempts[0].provider, 'bing');
+  assert.equal(out.attempts[0].ok, false);
+  assert.equal(out.attempts[0].status, 429);
+  assert.equal(out.attempts[1].ok, true);
+  assert.ok(transport.calls.length >= 2);
 });
