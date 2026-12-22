@@ -1,14 +1,20 @@
-// 搜索调度：Provider 注册、参数校验、有序回退、失败原因汇总。
-import { AppError, isAbortError } from '../errors.mjs';
+// 搜索调度：Provider 注册、参数校验、并行聚合与融合排序；解析逻辑留在各 Provider。
+import { AppError } from '../errors.mjs';
 import { createBingProvider } from './providers/bing.mjs';
 import { createDdgProvider } from './providers/ddg.mjs';
 import { createDdgLiteProvider } from './providers/ddg-lite.mjs';
 import { createBraveProvider } from './providers/brave.mjs';
+import { capabilityMatrix, normalizeProvider } from './providers/contract.mjs';
+import { runSearch } from './scheduler.mjs';
+import { fuse } from './fusion.mjs';
 
 export const FRESHNESS_VALUES = ['day', 'week', 'month', 'year'];
 const COUNTRY_RE = /^[A-Za-z]{2}$/;
 const LANG_RE = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
 const SEARCH_PARAM_KEYS = new Set(['query', 'count', 'provider', 'country', 'searchLang', 'freshness']);
+const FAILURE_OUTCOMES = new Set([
+  'blocked', 'parse_failed', 'timeout', 'network_error', 'overloaded', 'http_error', 'error',
+]);
 
 export function validateSearchOptions(args = {}, config) {
   if (args === null || typeof args !== 'object' || Array.isArray(args)) {
@@ -63,104 +69,140 @@ export function validateSearchOptions(args = {}, config) {
   return { query, count, provider, country, searchLang, freshness };
 }
 
+function attemptOf(outcome) {
+  return {
+    provider: outcome.id,
+    ok: outcome.ok,
+    results: outcome.resultCount,
+    ...(outcome.ignoredParams.length > 0 ? { ignoredParams: outcome.ignoredParams } : {}),
+    ...(outcome.ok ? {} : {
+      code: outcome.error?.code ?? (outcome.outcome === 'skipped' ? 'SKIPPED' : 'PROVIDER_ERROR'),
+      ...(outcome.error?.status !== undefined ? { status: outcome.error.status } : {}),
+      ...(outcome.error ? { error: outcome.error.message } : {}),
+    }),
+  };
+}
+
+function providerViewOf(outcome) {
+  return {
+    id: outcome.id,
+    ok: outcome.ok,
+    latencyMs: outcome.latencyMs,
+    resultCount: outcome.resultCount,
+    outcome: outcome.outcome,
+    ...(outcome.skipped ? { skipped: outcome.skipped } : {}),
+    ...(outcome.error ? { error: outcome.error } : {}),
+  };
+}
+
+function assemble({ outcome, options, attempts, providers }) {
+  const fused = fuse(outcome.results, { count: options.count, query: options.query });
+  const ignoredParams = outcome.ignoredParams;
+  const tail = {
+    ...(ignoredParams.length > 0 ? { ignoredParams } : {}),
+  };
+  if (fused.results.length > 0) {
+    const partial = outcome.outcomes.some((item) => item.outcome === 'skipped')
+      || outcome.outcomes.some((item) => !item.ok && FAILURE_OUTCOMES.has(item.outcome));
+    return {
+      provider: fused.provider,
+      status: partial ? 'partial' : 'ok',
+      results: fused.results,
+      attempts,
+      providers,
+      ...tail,
+    };
+  }
+  const successes = outcome.outcomes.filter((item) => item.ok);
+  if (successes.length > 0) {
+    return {
+      provider: successes[successes.length - 1].id,
+      status: 'empty',
+      results: [],
+      attempts,
+      providers,
+      ...tail,
+    };
+  }
+  const reasons = attempts
+    .filter((item) => !item.ok)
+    .map((item) => `${item.provider}：${item.code}${item.status ? ` HTTP ${item.status}` : ''}${item.error ? `（${item.error}）` : ''}`)
+    .join('；');
+  throw new AppError(
+    'SEARCH_ALL_PROVIDERS_FAILED',
+    `所有搜索 Provider 均失败：${reasons || '没有可用结果'}`,
+    { details: { attempts, providers } },
+  );
+}
+
 export function createSearchService({
   config,
   transport,
   logger = () => {},
   providers = null,
+  breaker = null,
 } = {}) {
   if (!config || !transport) throw new Error('createSearchService 需要 config 与 transport');
   const map = new Map();
-  if (providers) {
-    for (const provider of providers) map.set(provider.id, provider);
-  } else {
-    for (const provider of [createBingProvider(), createDdgProvider('ddg'), createDdgLiteProvider()]) {
-      map.set(provider.id, provider);
-    }
-    if (config.braveEnabled) map.set('brave', createBraveProvider());
+  const sources = providers
+    ? providers
+    : [
+      createBingProvider(),
+      createDdgProvider('ddg'),
+      createDdgLiteProvider(),
+      ...(config.braveEnabled ? [createBraveProvider()] : []),
+    ];
+  for (const raw of sources) {
+    const provider = normalizeProvider(raw);
+    map.set(provider.id, provider);
   }
-  const defaultOrder = [...map.keys()];
+  const order = [...map.values()];
 
   return {
     providerIds() {
       return [...map.keys()];
     },
     defaultOrder() {
-      return [...defaultOrder];
+      return [...map.keys()];
+    },
+    capabilities() {
+      return capabilityMatrix(order);
     },
     async search(args, { signal = null } = {}) {
       const options = validateSearchOptions(args, config);
-      const ids = options.provider ? [options.provider] : defaultOrder;
       if (options.provider && !map.has(options.provider)) {
         if (options.provider === 'brave' && !config.braveEnabled) {
           throw new AppError('BRAVE_API_KEY_MISSING', '未配置 BRAVE_API_KEY，Brave Provider 未启用', { provider: 'brave' });
         }
         throw new AppError('UNKNOWN_PROVIDER', `未知的 provider：${options.provider}（可用：${[...map.keys()].join('、')}）`);
       }
-
-      const attempts = [];
-      const ignoredAll = new Set();
-      let bestEmpty = null;
-      for (const id of ids) {
-        if (signal?.aborted) throw new AppError('ABORTED', '请求已取消');
-        const provider = map.get(id);
-        try {
-          const out = await provider.search(options.query, options, {
-            config, transport, signal, logger,
+      let outcome;
+      if (options.provider) {
+        outcome = await runSearch({
+          providers: [map.get(options.provider)], options, transport, config, signal, logger, breaker,
+        });
+      } else {
+        // 付费 Provider 不参与默认并行：只有免费源全部没有结果时才作为最后兜底调用，避免每次搜索都产生费用。
+        const free = order.filter((provider) => provider.kind !== 'paid-optional');
+        outcome = await runSearch({
+          providers: free, options, transport, config, signal, logger, breaker,
+        });
+        const paid = order.filter((provider) => provider.kind === 'paid-optional');
+        if (outcome.results.length === 0 && paid.length > 0 && signal?.aborted !== true) {
+          const fallback = await runSearch({
+            providers: paid, options, transport, config, signal, logger, breaker,
           });
-          const ignored = Array.isArray(out.ignoredParams) ? out.ignoredParams : [];
-          for (const name of ignored) ignoredAll.add(name);
-          attempts.push({
-            provider: id,
-            ok: true,
-            results: out.results?.length ?? 0,
-            ...(ignored.length > 0 ? { ignoredParams: ignored } : {}),
-          });
-          if (out.results && out.results.length > 0) {
-            return {
-              provider: id,
-              results: out.results,
-              attempts,
-              ...(ignoredAll.size > 0 ? { ignoredParams: [...ignoredAll] } : {}),
-            };
-          }
-          if (out.recognizedEmpty) {
-            bestEmpty = {
-              provider: id,
-              results: [],
-              recognizedEmpty: true,
-              ...(ignoredAll.size > 0 ? { ignoredParams: [...ignoredAll] } : {}),
-            };
-            continue;
-          }
-          throw new AppError('PROVIDER_PARSE_FAILED', `${id} 没有返回可识别结果`, { provider: id });
-        } catch (error) {
-          if (isAbortError(error, signal) || error?.code === 'ABORTED') {
-            throw new AppError('ABORTED', '请求已取消');
-          }
-          const appError = error instanceof AppError
-            ? error
-            : new AppError('PROVIDER_ERROR', String(error?.message ?? error), { provider: id });
-          if (!appError.provider) appError.provider = id;
-          attempts.push({
-            provider: id,
-            ok: false,
-            code: appError.code,
-            ...(appError.status !== null && appError.status !== undefined ? { status: appError.status } : {}),
-            error: appError.message,
-          });
+          outcome = {
+            outcomes: [...outcome.outcomes, ...fallback.outcomes],
+            results: [...outcome.results, ...fallback.results],
+            ignoredParams: [...new Set([...outcome.ignoredParams, ...fallback.ignoredParams])],
+            deadlineFired: outcome.deadlineFired || fallback.deadlineFired,
+          };
         }
       }
-      if (bestEmpty) return { ...bestEmpty, attempts };
-      const reasons = attempts
-        .filter((item) => !item.ok)
-        .map((item) => `${item.provider}：${item.code}${item.status ? ` HTTP ${item.status}` : ''}（${item.error}）`)
-        .join('；');
-      throw new AppError(
-        'SEARCH_ALL_PROVIDERS_FAILED',
-        `所有搜索 Provider 均失败：${reasons || '没有可用结果'}`,
-        { details: { attempts } },
-      );
+      const attempts = outcome.outcomes.map(attemptOf);
+      const providersView = outcome.outcomes.map(providerViewOf);
+      return assemble({ outcome, options, attempts, providers: providersView });
     },
   };
 }

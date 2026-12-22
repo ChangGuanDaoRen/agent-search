@@ -28,8 +28,11 @@
 | `src/network/policy.mjs` | URL 语法校验、IP 分类（IANA CIDR）、DNS 全量校验与目标地址返回 |
 | `src/network/transport.mjs` | `http`/`https` 统一传输、DNS 固定 lookup、逐跳重定向、并发限制器 |
 | `src/network/body.mjs` | 内容类型白名单、原始字节与解压后字节双上限、gzip/deflate/br 解码、超时与取消 |
-| `src/search/index.mjs` | Provider 注册、参数校验、有序回退与失败原因汇总 |
-| `src/search/normalize.mjs` | 统一结果结构、URL 规范化、去重、排名与 `publishedAt` |
+| `src/search/index.mjs` | Provider 注册、参数校验、编排 scheduler + fusion、失败原因汇总 |
+| `src/search/scheduler.mjs` | 能力闸、并行执行、统一总截止、熔断钩子与逐源 outcome 归集 |
+| `src/search/fusion.mjs` | 跨源去重合并、加权 RRF、共识/词法/时效加分与截断 |
+| `src/search/normalize.mjs` | 统一结果结构、URL 规范化、去重键 `canonicalKey`、排名与 `publishedAt` |
+| `src/search/providers/contract.mjs` | Provider 契约、能力位（`timeRange`/`locale`/`weight`）与能力表 |
 | `src/search/providers/*.mjs` | `bing`、`ddg`、`ddg-lite` 与可选 `brave`（LLM Context） |
 | `src/content/html.mjs` | HTML 实体解码（十进制/十六进制/非 BMP）、标签/属性解析、class 匹配 |
 | `src/content/extract.mjs` | 单次扫描栈式解析、资源预算与线性降级、正文容器识别、标题/日期/正文提取与 `fetchPage` |
@@ -41,5 +44,7 @@
 
 - 不为通过测试而放宽安全策略或删除错误分类；发现无法安全实现的能力应明确拒绝并测试。
 - 新增 Provider 必须遵守统一接口，区分「验证码/反爬」「解析失败」与「真正无结果」，并可通过 `provider` 显式选择。
+- 搜索默认并行执行免费 Provider，按加权 RRF 融合；`search.provider` 是「贡献最高分的引擎 id」（不再表示首个成功返回的源），结果顺序由融合分数决定。付费 Provider（`kind: "paid-optional"`）不参与默认并行，只在显式 `provider` 或免费源全部没有结果时兜底调用，避免默认产生费用。
+- 能力闸照 SearXNG 口径：某参数只有部分 Provider 支持时，只跳过不支持的 Provider 并记 `skipped`；全员都不支持时照常请求并在顶层 `ignoredParams` 报告。
 - 任何新的请求参数必须在 `config.mjs` 或 Provider 校验中严格校验；不支持的参数要记录在 `ignoredParams`，不能伪造过滤效果。
 - 新增网络行为必须补安全测试，至少验证实际连接目标而不是只测语法函数。

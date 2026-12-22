@@ -428,3 +428,66 @@ test('工具未知参数拒绝：search/fetch 在校验阶段拒绝，不触达�
   );
   assert.equal(calls.length, 0, '未知参数不得进入 Provider 或网络层');
 });
+
+test('付费 Provider 成本闸：默认并行不调用，免费源全无结果时才兜底，显式指定只走付费', async () => {
+  const config = testConfig({ BRAVE_API_KEY: 'fake-brave-key-1234567890' });
+  const resultOf = (url) => [{
+    title: 'T', url, snippet: '', publishedAt: null, rank: 1,
+  }];
+
+  const freeCalls = [];
+  const freeOk = {
+    id: 'bing',
+    async search() { freeCalls.push('bing'); return { results: resultOf('https://example.com/free'), ignoredParams: [] }; },
+  };
+  const paidCalls = [];
+  const paid = {
+    id: 'brave',
+    kind: 'paid-optional',
+    async search() { paidCalls.push('brave'); return { results: resultOf('https://example.com/paid'), ignoredParams: [] }; },
+  };
+  const service = createSearchService({ config, transport: {}, providers: [freeOk, paid] });
+  const out = await service.search({ query: 'q' });
+  assert.deepEqual(freeCalls, ['bing']);
+  assert.deepEqual(paidCalls, [], '免费源有结果时不得调用付费接口');
+  assert.equal(out.results.length, 1);
+  assert.equal(out.attempts.length, 1);
+
+  const failingCalls = [];
+  const failingFree = {
+    id: 'bing',
+    async search() { failingCalls.push('bing'); throw new AppError('NETWORK_ERROR', 'reset'); },
+  };
+  const fallbackPaidCalls = [];
+  const fallbackPaid = {
+    id: 'brave',
+    kind: 'paid-optional',
+    async search() { fallbackPaidCalls.push('brave'); return { results: resultOf('https://example.com/paid'), ignoredParams: [] }; },
+  };
+  const fallback = await createSearchService({
+    config, transport: {}, providers: [failingFree, fallbackPaid],
+  }).search({ query: 'q' });
+  assert.deepEqual(failingCalls, ['bing']);
+  assert.deepEqual(fallbackPaidCalls, ['brave']);
+  assert.equal(fallback.results.length, 1);
+  assert.equal(fallback.attempts.length, 2);
+  assert.equal(fallback.attempts[0].ok, false);
+  assert.equal(fallback.attempts[1].ok, true);
+
+  const explicitPaidCalls = [];
+  const explicitFreeCalls = [];
+  const explicitPaid = {
+    id: 'brave',
+    kind: 'paid-optional',
+    async search() { explicitPaidCalls.push('brave'); return { results: resultOf('https://example.com/paid'), ignoredParams: [] }; },
+  };
+  const explicitFree = {
+    id: 'bing',
+    async search() { explicitFreeCalls.push('bing'); return { results: resultOf('https://example.com/free'), ignoredParams: [] }; },
+  };
+  await createSearchService({
+    config, transport: {}, providers: [explicitFree, explicitPaid],
+  }).search({ query: 'q', provider: 'brave' });
+  assert.deepEqual(explicitPaidCalls, ['brave']);
+  assert.deepEqual(explicitFreeCalls, [], '显式指定付费源时不应调用免费源');
+});

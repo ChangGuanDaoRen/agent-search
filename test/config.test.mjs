@@ -12,6 +12,8 @@ test('配置：默认值、环境变量覆盖与非法值拒绝', () => {
   assert.equal(def.htmlMaxTags, DEFAULTS.htmlMaxTags);
   assert.equal(def.htmlMaxDepth, DEFAULTS.htmlMaxDepth);
   assert.equal(def.htmlMaxNodes, DEFAULTS.htmlMaxNodes);
+  assert.equal(def.searchDeadlineMs, 15000);
+  assert.equal(def.maxConcurrentRequests, 12);
   assert.equal(def.braveEnabled, false);
   assert.equal(def.braveApiKey, '');
   assert.deepEqual(def.warnings, []);
@@ -27,6 +29,7 @@ test('配置：默认值、环境变量覆盖与非法值拒绝', () => {
     SEARCH_HTML_MAX_TAGS: '500',
     SEARCH_HTML_MAX_DEPTH: '32',
     SEARCH_HTML_MAX_NODES: '800',
+    SEARCH_DEADLINE_MS: '9000',
   });
   assert.equal(cfg.requestTimeoutMs, 3000);
   assert.equal(cfg.maxRedirects, 3);
@@ -38,6 +41,7 @@ test('配置：默认值、环境变量覆盖与非法值拒绝', () => {
   assert.equal(cfg.htmlMaxTags, 500);
   assert.equal(cfg.htmlMaxDepth, 32);
   assert.equal(cfg.htmlMaxNodes, 800);
+  assert.equal(cfg.searchDeadlineMs, 9000);
 
   for (const env of [
     { SEARCH_TIMEOUT_MS: 'abc' },
@@ -53,6 +57,8 @@ test('配置：默认值、环境变量覆盖与非法值拒绝', () => {
     { SEARCH_HTML_MAX_DEPTH: '2001' },
     { SEARCH_HTML_MAX_NODES: '1000001' },
     { SEARCH_BRAVE_CONTEXT_THRESHOLD_MODE: 'invalid' },
+    { SEARCH_DEADLINE_MS: '0' },
+    { SEARCH_DEADLINE_MS: 'abc' },
   ]) {
     assert.throws(() => loadConfig(env), (error) => error instanceof ConfigError, JSON.stringify(env));
   }

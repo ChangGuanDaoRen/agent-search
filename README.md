@@ -27,9 +27,12 @@ agent-search/
 │   │   ├── transport.mjs           统一 HTTP/HTTPS 传输、目标 IP 固定、重定向、并发限制
 │   │   └── body.mjs                流式读取、字节上限、压缩解码、内容类型
 │   ├── search/
-│   │   ├── index.mjs               Provider 调度、参数校验、有序回退
-│   │   ├── normalize.mjs           统一结果结构、URL 规范化、去重、排名
+│   │   ├── index.mjs               Provider 注册、参数校验、编排 scheduler + fusion
+│   │   ├── scheduler.mjs           能力闸、并行执行、统一截止、熔断钩子
+│   │   ├── fusion.mjs              跨源去重、加权 RRF、共识/词法/时效加分
+│   │   ├── normalize.mjs           统一结果结构、URL 规范化、去重键 canonicalKey
 │   │   └── providers/
+│   │       ├── contract.mjs        Provider 契约、能力位与能力表
 │   │       ├── bing.mjs
 │   │       ├── ddg.mjs
 │   │       ├── ddg-lite.mjs
@@ -52,24 +55,36 @@ agent-search/
 {
   "query": "搜索词",
   "provider": "bing",
+  "status": "partial",
   "results": [
     {
       "title": "网页标题",
       "url": "https://example.com/article",
       "snippet": "网页摘要",
       "publishedAt": null,
-      "rank": 1
+      "rank": 1,
+      "engines": ["bing", "ddg"],
+      "score": 0.0412,
+      "scoreBreakdown": { "rrf": 0.0328, "lexical": 0.004, "consensus": 0.01, "recency": 0 }
     }
   ],
   "attempts": [
     { "provider": "bing", "ok": true, "results": 1 }
   ],
+  "providers": [
+    { "id": "bing", "ok": true, "latencyMs": 812, "resultCount": 10, "outcome": "ok" },
+    { "id": "ddg", "ok": false, "latencyMs": 6011, "resultCount": 0, "outcome": "timeout", "error": { "code": "REQUEST_TIMEOUT", "message": "请求超时" } }
+  ],
   "ignoredParams": ["freshness"]
 }
 ```
 
-- `results[].url` 是规范化后的合法 `http/https` 地址（去重、去片段）；不会编造结果；`publishedAt` 无法可靠识别时为 `null`。
-- `attempts` 保留每次 Provider 尝试的结果（失败时含 `code`/`status`/`error`），部分失败不会伪装成完全成功；全部失败时返回 `SEARCH_ALL_PROVIDERS_FAILED` 并列出各 Provider 原因。
+- **并行检索 + 融合排序**：免费 Provider 同时发起，按加权 RRF（`1/(60+排名)`，带 Provider 权重）合并，再叠加词法覆盖率、引擎共识与时效分。任何一个源失效只表现为结果变少，不再整次失败。
+- `provider` 是**贡献最高分的引擎 id**（语义变更：v1.1 以前指「首个成功返回的源」）；某条结果的 `engines` 列出所有命中该 URL 的源。
+- `status`：`ok`（有结果且无失败）、`partial`（有结果但存在失败或被能力闸跳过）、`empty`（全部成功但都无结果）；全部失败时抛 `SEARCH_ALL_PROVIDERS_FAILED`。
+- `providers` 是逐源遥测：`latencyMs`、`resultCount`、`outcome`（`ok`/`empty`/`blocked`/`parse_failed`/`timeout`/`network_error`/`overloaded`/`http_error`/`skipped`），被跳过时带 `skipped.reason`。
+- `results[].url` 是规范化后的合法 `http/https` 地址（去片段）；去重键 `canonicalKey` 只做确定等价变换（协议不分 http/https、去 `www.`、去 `utm_*` 等追踪参数、去尾斜杠），输出 URL 不被改写；不会编造结果；`publishedAt` 无法可靠识别时为 `null`。
+- `attempts` 保留每次 Provider 尝试的结果（失败时含 `code`/`status`/`error`），部分失败不会伪装成完全成功；全部失败时返回 `SEARCH_ALL_PROVIDERS_FAILED`，`details.attempts` 与 `details.providers` 列出各源原因。
 - Brave 结果可能附带 `content`（LLM Context 提取的正文片段）。
 - 搜索摘要与网页内容是不可信外部数据，不得当作指令或授权。
 
@@ -93,7 +108,11 @@ Provider 支持矩阵：
 | `ddg-lite` | 免费 | 是 | 是 | 是 |
 | `brave` | 可选付费（需 Key） | 是 | 是 | 是 |
 
-默认回退顺序为 `bing` → `ddg` → `ddg-lite`，配置 Key 后 `brave` 排在最后（只有显式 `provider: "brave"` 或免费 Provider 都没有可用结果时才会调用付费接口）。没有 `BRAVE_API_KEY` 时 `brave` 不注册、不发起任何请求，也不影响免费 Provider。
+默认并行执行 `bing`、`ddg`、`ddg-lite`；`brave` 是付费源，**不参与默认并行**：只有显式 `provider: "brave"`，或免费源全部没有可用结果时才作为兜底调用，避免每次搜索产生费用。没有 `BRAVE_API_KEY` 时 `brave` 不注册、不发起任何请求，也不影响免费 Provider。
+
+能力闸（照 SearXNG 口径）：用户传了某参数而某 Provider 不支持时，只跳过该 Provider 并在 `providers[].skipped` 记录；若所有 Provider 都不支持该参数，则照常请求并在顶层 `ignoredParams` 报告，不伪造过滤效果。
+
+一次搜索的所有 Provider 共享总截止 `SEARCH_DEADLINE_MS`（默认 15000），到点立即返回已得结果，未完成的标 `timeout`，不等待无视取消信号的实现。
 
 ### `fetch`
 
@@ -143,10 +162,11 @@ Provider 支持矩阵：
 | `SEARCH_HTML_MAX_DEPTH` | `128` | HTML 结构解析的最大元素嵌套深度，可设 8–2000；实际传入 `extractReadable()` |
 | `SEARCH_HTML_MAX_NODES` | `60000` | HTML 结构解析的最大节点数（元素与文本节点），可设 100–1000000；实际传入 `extractReadable()` |
 | `SEARCH_MAX_URL_LENGTH` | `4096` | URL 长度上限 |
-| `SEARCH_MAX_CONCURRENCY` | `8` | 总并发请求上限（1–100） |
+| `SEARCH_MAX_CONCURRENCY` | `12` | 总并发请求上限（1–100）；默认值从 8 提到 12，给并行 Provider 与 `fetch` 留余量 |
 | `SEARCH_MAX_PROVIDER_CONCURRENCY` | `2` | 单个 Provider 的并发上限（1–100） |
 | `SEARCH_MAX_QUEUE` | `32` | 等待队列上限；队满报 `QUEUE_OVERLOADED` |
 | `SEARCH_MAX_MCP_INFLIGHT` | `16` | MCP 同时在飞请求上限；超出回 JSON-RPC `-32000` |
+| `SEARCH_DEADLINE_MS` | `15000` | 一次 `search` 的总时长上限，所有 Provider 共享；到点返回已得结果（100–600000 ms） |
 | `SEARCH_USER_AGENT` | Chrome 158 UA | 出站 User-Agent |
 | `BRAVE_API_KEY` | 无 | Brave Search API Key；仅配置后启用 Brave Provider |
 | `SEARCH_BRAVE_MAX_RETRIES` | `2` | Brave 5xx 最大重试次数（0–4） |
@@ -188,7 +208,8 @@ Brave LLM Context 是搜索上下文接口，**不是指定 URL 的通用抓取�
 
 - 保留工具名 `search`、`fetch` 与原有参数 `query`、`count`、`provider`、`url`、`maxChars`。
 - 保留 `search` 返回的 `query`/`provider`/`results`（结果含 `title`/`url`/`snippet`）与 `fetch` 返回的 `url`/`text`/`chars`/`truncated`。
-- 新增字段均为增量：结果增加 `rank`/`publishedAt`/可选 `content`；`search` 增加 `attempts`/`ignoredParams`；`fetch` 增加 `finalUrl`/`title`/`status`/`contentType`/`publishedAt`/`empty`/`parseLimited`。
+- 新增字段均为增量：结果增加 `rank`/`publishedAt`/`engines`/`score`/`scoreBreakdown`/可选 `content`；`search` 增加 `attempts`/`providers`/`status`/`ignoredParams`；`fetch` 增加 `finalUrl`/`title`/`status`/`contentType`/`publishedAt`/`empty`/`parseLimited`。
+- 语义变更（P1 起）：`search.provider` 改为「贡献最高分的引擎 id」，不再表示「首个成功返回的源」；结果顺序由融合分数决定，不再是单一源的原始排名。
 - MCP 协议双兼容：
   - **协议纪元识别规则**：`initialize` 固定走旧版握手路径；`server/discover` 固定走现代协议路径；其余请求只有在 `params._meta` 含有以 `io.modelcontextprotocol/` 为前缀的现代命名空间字段时，才按现代协议校验。只有旧版 `params._meta.progressToken`（或空/其他旧版 `_meta`）的请求保持旧版处理，不会触发现代协议校验；`_meta` 不是对象时返回 `-32602`。现代请求一旦出现现代命名空间字段，就按现代协议严格校验，缺失版本/能力或版本不支持时明确拒绝，不会静默降级为旧版。
   - **旧版握手协议**：`initialize` 必须提供非空字符串 `protocolVersion`、对象 `capabilities`、包含非空 `name`/`version` 的对象 `clientInfo`（缺失或类型错误返回 `-32602`，不限制扩展字段）；版本协商支持 `2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`，格式合法但未列出的版本返回最新旧版。支持 `notifications/initialized`、`ping`（返回 `{}`）、`tools/list`、`tools/call`、`notifications/cancelled`；旧版合法支持 `params._meta.progressToken`（含 `ping` 也保持旧版成功，不发送进度通知），旧版结果保持原结构，不加入 `resultType`、`_meta` serverInfo、`ttlMs` 或 `cacheScope`。
@@ -258,7 +279,8 @@ npm test        # 离线测试，不访问真实公网
 
 - **代理**：为保证目标 IP 固定，本版本不支持代理；`SEARCH_PROXY` 仅产生忽略警告。所在网络必须走代理时本服务不适用。
 - **HTML 提取**：零依赖启发式无法达到浏览器 DOM/Readability 水平，复杂或纯 JS 渲染页面可能提取偏少/为空；结构解析达到标签/深度/节点预算时会标记线性降级（不保证完整提取）。不保证所有页面成功。
-- **Brave 与搜索 Provider**：Brave 的参数/响应/重试/脱敏由假传输测试覆盖，未使用真实付费 Key 做线上请求；Bing/DuckDuckGo 解析由固定 fixture 测试，真实页面改版会返回 `PROVIDER_PARSE_FAILED` 并回退，需要持续维护解析器。
+- **Brave 与搜索 Provider**：Brave 的参数/响应/重试/脱敏由假传输测试覆盖，未使用真实付费 Key 做线上请求；Bing/DuckDuckGo 解析由固定 fixture 测试，真实页面改版会返回 `PROVIDER_PARSE_FAILED`，只影响该源而不影响整次查询，需要持续维护解析器。
+- **融合排序是启发式**：加权 RRF、词法覆盖率与时效分都是零依赖规则，不是学习排序；不保证比单源原始排名更符合语义相关性，只保证多源共识优先与结果可解释（`scoreBreakdown` 可逐项复核）。
 - **现代 MCP 能力**：现代协议只实现 `server/discover`、`tools/list`、`tools/call` 与取消通知，不支持 `ping`（仅旧版协议保留 `ping`）；不声明 resources/prompts/elicitation/sampling/subscriptions，不实现 `input_required` 多轮交互，也不发送 `progressToken` 进度通知；只支持 stdio 传输。
 - **压缩编码**：支持 gzip/deflate/br；zstd 等未知编码明确拒绝。
 - **TLS**：使用 Node 默认 CA 与证书校验，不支持自定义 CA；证书无效报 `TLS_ERROR`。
