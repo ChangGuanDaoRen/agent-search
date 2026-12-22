@@ -4,7 +4,7 @@ import { createBingProvider } from './providers/bing.mjs';
 import { createDdgProvider } from './providers/ddg.mjs';
 import { createDdgLiteProvider } from './providers/ddg-lite.mjs';
 import { createBraveProvider } from './providers/brave.mjs';
-import { capabilityMatrix, normalizeProvider } from './providers/contract.mjs';
+import { normalizeProvider } from './providers/contract.mjs';
 import { runSearch } from './scheduler.mjs';
 import { fuse } from './fusion.mjs';
 
@@ -164,9 +164,6 @@ export function createSearchService({
     },
     defaultOrder() {
       return [...map.keys()];
-    },
-    capabilities() {
-      return capabilityMatrix(order);
     },
     async search(args, { signal = null } = {}) {
       const options = validateSearchOptions(args, config);
