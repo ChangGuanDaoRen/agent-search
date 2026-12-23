@@ -1,5 +1,8 @@
 // 正文提取：单次扫描 + 栈式标签配对构建轻量树，再优先选取 article/main/常见正文容器。
 // 零依赖启发式实现，有明确的标签数/嵌套深度/节点数预算；达到预算时线性降级，不继续无界扫描。
+import crypto from 'node:crypto';
+import { AppError } from '../errors.mjs';
+import { urlKey } from '../cache/key.mjs';
 import { decodeBuffer, headerValue, parseContentType } from '../network/body.mjs';
 import {
   decodeHtmlEntities, parseTagAttributes, truncateByCodePoints,
@@ -416,28 +419,120 @@ export function extractReadable(html, options = {}) {
   return { title, text, publishedAt, empty: text === '', parseLimited: false };
 }
 
+const TEXT_HASH_LENGTH = 16;
+
+function sha256Hex(text) {
+  return crypto.createHash('sha256').update(String(text ?? '')).digest('hex');
+}
+
+/**
+ * 按 offset/limit 或 maxChars 切出返回文本。
+ * offset/limit 用 UTF-16 下标（与 String#slice 一致），另有 chars 给完整提取的码点数。
+ */
+function applyWindow(text, { maxChars, offset, limit }) {
+  const chars = [...text].length;
+  const useWindow = offset > 0 || (Number.isInteger(limit) && limit > 0);
+  if (!useWindow) {
+    const info = truncateByCodePoints(text, maxChars);
+    return {
+      text: info.text, chars: info.chars, truncated: info.truncated, offset: 0, limit: null,
+    };
+  }
+  const start = Math.max(0, Math.min(offset, text.length));
+  const size = Number.isInteger(limit) && limit > 0 ? limit : Math.max(1, maxChars);
+  const end = Math.min(text.length, start + size);
+  return {
+    text: text.slice(start, end),
+    chars,
+    truncated: end < text.length,
+    offset: start,
+    limit: size,
+  };
+}
+
+function buildFetchResult(page, inputUrl, { maxChars, offset, limit, cached, cachedAt, cacheAvailable }) {
+  const text = String(page.text ?? '');
+  const window = applyWindow(text, { maxChars, offset, limit });
+  const ageSeconds = cached && Number.isFinite(cachedAt)
+    ? Math.max(0, Math.floor((Date.now() - cachedAt) / 1000))
+    : undefined;
+  return {
+    url: inputUrl,
+    finalUrl: page.finalUrl,
+    title: page.title ?? '',
+    status: page.status ?? null,
+    contentType: page.contentType ?? '',
+    publishedAt: page.publishedAt ?? null,
+    text: window.text,
+    chars: window.chars,
+    truncated: window.truncated,
+    empty: page.empty === true,
+    parseLimited: page.parseLimited === true,
+    etag: page.etag ?? null,
+    lastModified: page.lastModified ?? null,
+    textHash: page.textHash ?? sha256Hex(text).slice(0, TEXT_HASH_LENGTH),
+    ...(window.limit !== null ? { offset: window.offset, limit: window.limit } : {}),
+    ...(cached ? { cached: true, cachedAt, ageSeconds } : {}),
+    ...(cacheAvailable === false ? { cacheAvailable: false } : {}),
+  };
+}
+
 /**
  * 抓取一个 URL 并提取正文。返回兼容旧字段 + 新增来源信息。
+ * 传入 cache 且未 refresh 时优先读缓存；过期条目用条件请求续期（304 只更新时间）。
  */
 export async function fetchPage(rawUrl, {
   transport,
   config,
   signal = null,
   maxChars = config.defaultFetchChars,
+  cache = null,
+  refresh = false,
+  offset = 0,
+  limit = null,
 } = {}) {
   if (!transport) throw new Error('fetchPage 需要 transport');
   const inputUrl = String(rawUrl ?? '').trim();
-  const response = await transport.request(inputUrl, {
-    maxBytes: config.maxResponseBytes,
-    maxWireBytes: config.maxWireBytes,
-    allowedContentTypes: FETCH_TYPES,
-    allowMissingContentType: true,
-    headers: {
-      accept: 'text/html,application/xhtml+xml;q=0.9,text/plain;q=0.8',
-    },
-    limiterKey: 'fetch',
-    signal,
-  });
+  const cacheUsable = Boolean(cache?.enabled);
+  const cacheKey = cacheUsable ? urlKey(inputUrl) : '';
+  let stale = null;
+  if (cacheUsable && !refresh) {
+    const hit = cache.getPage(cacheKey);
+    if (hit && Date.now() - hit.fetchedAt < cache.ttlMs) {
+      return buildFetchResult(hit, inputUrl, {
+        maxChars, offset, limit, cached: true, cachedAt: hit.fetchedAt,
+      });
+    }
+    stale = hit;
+  }
+  const conditionalHeaders = {};
+  if (stale?.etag) conditionalHeaders['if-none-match'] = stale.etag;
+  if (stale?.lastModified) conditionalHeaders['if-modified-since'] = stale.lastModified;
+  let response;
+  try {
+    response = await transport.request(inputUrl, {
+      maxBytes: config.maxResponseBytes,
+      maxWireBytes: config.maxWireBytes,
+      allowedContentTypes: FETCH_TYPES,
+      allowMissingContentType: true,
+      headers: {
+        accept: 'text/html,application/xhtml+xml;q=0.9,text/plain;q=0.8',
+        ...conditionalHeaders,
+      },
+      limiterKey: 'fetch',
+      signal,
+    });
+  } catch (error) {
+    // 304 不是错误：内容未变，只续期缓存并返回已有正文
+    if (stale && error instanceof AppError && error.status === 304) {
+      cache.touch(cacheKey);
+      const refreshed = cache.getPage(cacheKey) ?? stale;
+      return buildFetchResult(refreshed, inputUrl, {
+        maxChars, offset, limit, cached: true, cachedAt: refreshed.fetchedAt,
+      });
+    }
+    throw error;
+  }
   const contentTypeRaw = response.contentType || headerValue(response.headers, 'content-type');
   const type = parseContentType(contentTypeRaw).type || 'text/html';
   const decoded = decodeBuffer(response.body, contentTypeRaw);
@@ -463,18 +558,30 @@ export async function fetchPage(rawUrl, {
     empty = extracted.empty;
     parseLimited = extracted.parseLimited;
   }
-  const truncatedInfo = truncateByCodePoints(text, maxChars);
-  return {
+  const record = {
+    urlHash: cacheKey,
     url: inputUrl,
     finalUrl: response.finalUrl,
     title,
+    text,
+    textHash: sha256Hex(text).slice(0, TEXT_HASH_LENGTH),
+    etag: headerValue(response.headers, 'etag').trim() || null,
+    lastModified: headerValue(response.headers, 'last-modified').trim() || null,
     status: response.statusCode,
     contentType: type,
     publishedAt,
-    text: truncatedInfo.text,
-    chars: truncatedInfo.chars,
-    truncated: truncatedInfo.truncated,
     empty,
     parseLimited,
+    fetchedAt: Date.now(),
   };
+  if (cacheUsable) {
+    cache.putPage(record);
+    cache.prune();
+  }
+  return buildFetchResult(record, inputUrl, {
+    maxChars,
+    offset,
+    limit,
+    cacheAvailable: cache ? cache.enabled : undefined,
+  });
 }

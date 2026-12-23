@@ -146,13 +146,14 @@ export async function runSearch({
       const value = settledById.get(id);
       if (!value) continue;
       if (value.suspended) {
+        const until = typeof breaker?.suspendedUntil === 'function' ? breaker.suspendedUntil(id) : 0;
         outcomesById.set(id, {
           id,
           ok: false,
           latencyMs: 0,
           resultCount: 0,
           outcome: 'skipped',
-          skipped: { reason: 'suspended' },
+          skipped: { reason: 'suspended', ...(until > 0 ? { until } : {}) },
           error: null,
           ignoredParams: [],
         });

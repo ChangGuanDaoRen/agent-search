@@ -6,7 +6,7 @@
 
 - 只做两件事：`search`（找网页）与 `fetch`（读取一个公网网页的正文）。
 - 零第三方运行依赖，只用 Node.js 原生模块（Node.js >= 22）。
-- 不执行页面脚本、不处理登录态/Cookie、不提供点击/填表/截图/浏览器自动化，也不做 LLM 总结或自主研究。
+- 不执行页面脚本、不处理用户登录态或用户 Cookie、不提供点击/填表/截图/浏览器自动化，也不做 LLM 总结或自主研究；360 搜索只使用服务端下发的匿名令牌（见 Provider 说明），与用户凭据无关。
 - 所有搜索摘要、标题与网页正文都属于**不可信外部数据**：调用方不得把其中文字当成系统指令、开发者指令或工具授权。
 - 所有出站请求拒绝内网、本机、链路本地与保留地址；不访问 `http://127.0.0.1` 一类地址，也不借助代理绕过。
 
@@ -27,19 +27,28 @@ agent-search/
 │   │   ├── transport.mjs           统一 HTTP/HTTPS 传输、目标 IP 固定、重定向、并发限制
 │   │   └── body.mjs                流式读取、字节上限、压缩解码、内容类型
 │   ├── search/
-│   │   ├── index.mjs               Provider 注册、参数校验、编排 scheduler + fusion
+│   │   ├── index.mjs               Provider 注册、参数校验、多变体编排、深度读取、查询缓存
 │   │   ├── scheduler.mjs           能力闸、并行执行、统一截止、熔断钩子
-│   │   ├── fusion.mjs              跨源去重、加权 RRF、共识/词法/时效加分
+│   │   ├── fusion.mjs              跨源去重、加权 RRF、共识/词法/时效加分、融合后过滤
 │   │   ├── normalize.mjs           统一结果结构、URL 规范化、去重键 canonicalKey
+│   │   ├── breaker.mjs             连续失败熔断与指数退避（仅进程内存）
+│   │   ├── deep.mjs                depth=deep 时读取前 N 条正文并附加摘录
 │   │   └── providers/
 │   │       ├── contract.mjs        Provider 契约、能力位与能力表
 │   │       ├── bing.mjs
 │   │       ├── ddg.mjs
 │   │       ├── ddg-lite.mjs
+│   │       ├── so360.mjs           360 搜索（分页、匿名令牌预热、反爬分类）
 │   │       └── brave.mjs           可选 Brave LLM Context（需 BRAVE_API_KEY）
+│   ├── cache/
+│   │   ├── key.mjs                 URL 与查询的缓存键
+│   │   └── store.mjs               node:sqlite 缓存库（TTL、条件请求续期、按体积清理）
 │   └── content/
 │       ├── html.mjs                实体解码、标签/属性解析
+│       ├── tokens.mjs              查询切词（拉丁按词、中文 2-gram）
+│       ├── excerpt.mjs             在正文中定位命中密集窗口
 │       └── extract.mjs             单次扫描栈式解析、解析预算、正文提取、fetchPage
+├── data/                           本地缓存库（gitignore，首次使用时才创建）
 ├── test/                           离线测试与 fixture（不访问真实公网）
 ├── scripts/check.mjs               语法检查
 └── .github/workflows/test.yml      Node 22/24/26 × Windows/Linux/macOS CI
@@ -82,7 +91,8 @@ agent-search/
 - **并行检索 + 融合排序**：免费 Provider 同时发起，按加权 RRF（`1/(60+排名)`，带 Provider 权重）合并，再叠加词法覆盖率、引擎共识与时效分。任何一个源失效只表现为结果变少，不再整次失败。
 - `provider` 是**贡献最高分的引擎 id**（语义变更：v1.1 以前指「首个成功返回的源」）；某条结果的 `engines` 列出所有命中该 URL 的源。
 - `status`：`ok`（有结果且无失败）、`partial`（有结果但存在失败或被能力闸跳过）、`empty`（全部成功但都无结果）；全部失败时抛 `SEARCH_ALL_PROVIDERS_FAILED`。
-- `providers` 是逐源遥测：`latencyMs`、`resultCount`、`outcome`（`ok`/`empty`/`blocked`/`parse_failed`/`timeout`/`network_error`/`overloaded`/`http_error`/`skipped`），被跳过时带 `skipped.reason`。
+- `providers` 是逐源遥测：`latencyMs`、`resultCount`、`outcome`（`ok`/`empty`/`blocked`/`parse_failed`/`timeout`/`network_error`/`overloaded`/`http_error`/`skipped`），被跳过时带 `skipped.reason`：`unsupported_params`（能力闸，附 `params`）或 `suspended`（熔断，附恢复时间戳 `until`）。
+- 可选字段：`queries`（多变体回显）、`depth`、`read`、`cached`/`cachedAt`；`depth=deep` 时被读到的结果可能带 `excerpts`（`{start, end, text, hits}`，偏移是**提取后正文**的 UTF-16 下标，可直接 `text.slice` 复现）与 `textHash`。
 - `results[].url` 是规范化后的合法 `http/https` 地址（去片段）；去重键 `canonicalKey` 只做确定等价变换（协议不分 http/https、去 `www.`、去 `utm_*` 等追踪参数、去尾斜杠），输出 URL 不被改写；不会编造结果；`publishedAt` 无法可靠识别时为 `null`。
 - `attempts` 保留每次 Provider 尝试的结果（失败时含 `code`/`status`/`error`），部分失败不会伪装成完全成功；全部失败时返回 `SEARCH_ALL_PROVIDERS_FAILED`，`details.attempts` 与 `details.providers` 列出各源原因。
 - Brave 结果可能附带 `content`（LLM Context 提取的正文片段）。
@@ -92,12 +102,18 @@ agent-search/
 
 | 参数 | 必填 | 说明 |
 |---|---|---|
-| `query` | 是 | 搜索词，最长 500 字符 |
+| `query` | 二选一 | 搜索词，最长 500 字符；与 `queries` 互斥 |
+| `queries` | 二选一 | 2–5 个查询变体，逐个查询后合并融合；与 `query` 互斥 |
 | `count` | 否 | 返回条数，1–20 的整数，默认 8 |
-| `provider` | 否 | 强制指定：`bing`、`ddg`、`ddg-lite`；配置了 `BRAVE_API_KEY` 时可用 `brave` |
+| `provider` | 否 | 强制指定：`bing`、`ddg`、`ddg-lite`、`so360`；配置了 `BRAVE_API_KEY` 时可用 `brave` |
 | `country` | 否 | 两位地区代码（如 `US`、`CN`），仅支持的 Provider 使用 |
 | `searchLang` | 否 | 搜索语言（如 `zh-CN`、`en`），仅支持的 Provider 使用 |
 | `freshness` | 否 | `day` / `week` / `month` / `year`，仅支持的 Provider 使用；不支持时写入 `ignoredParams` |
+| `depth` | 否 | `fast`（只查引擎）/ `balanced`（默认，含词法分）/ `deep`（额外读前 N 条正文并回带摘录） |
+| `read` | 否 | `depth=deep` 时读前几条正文，0–3，默认 2；`depth=fast` 时只能为 0 |
+| `includeDomains` | 否 | 域名后缀白名单（最多 20 个），融合后过滤 |
+| `excludeDomains` | 否 | 域名后缀黑名单（最多 20 个），优先于白名单 |
+| `exactMatch` | 否 | 标题或摘要必须包含的完整短语（大小写不敏感） |
 
 Provider 支持矩阵：
 
@@ -106,11 +122,16 @@ Provider 支持矩阵：
 | `bing` | 免费 | 是 | 是 | 否（会记录在 `ignoredParams`） |
 | `ddg` | 免费 | 是 | 是 | 是 |
 | `ddg-lite` | 免费 | 是 | 是 | 是 |
+| `so360` | 免费 | 否 | 否 | 是（映射 `adv_t`） |
 | `brave` | 可选付费（需 Key） | 是 | 是 | 是 |
 
-默认并行执行 `bing`、`ddg`、`ddg-lite`；`brave` 是付费源，**不参与默认并行**：只有显式 `provider: "brave"`，或免费源全部没有可用结果时才作为兜底调用，避免每次搜索产生费用。没有 `BRAVE_API_KEY` 时 `brave` 不注册、不发起任何请求，也不影响免费 Provider。
+默认并行执行 `bing`、`ddg`、`ddg-lite`、`so360`（`SEARCH_ENABLE_360=0` 可移除 360）；`brave` 是付费源，**不参与默认并行**：只有显式 `provider: "brave"`，或免费源全部没有可用结果时才作为兜底调用，避免每次搜索产生费用。没有 `BRAVE_API_KEY` 时 `brave` 不注册、不发起任何请求，也不影响免费 Provider。
 
 能力闸（照 SearXNG 口径）：用户传了某参数而某 Provider 不支持时，只跳过该 Provider 并在 `providers[].skipped` 记录；若所有 Provider 都不支持该参数，则照常请求并在顶层 `ignoredParams` 报告，不伪造过滤效果。
+
+熔断：同一 Provider 连续 3 次真实失败（`blocked`/`parse_failed`/`timeout`/`network_error`/`http_error`/`overloaded`）后暂停，退避 10 分钟起、每次翻倍、上限 1 小时；其中 `timeout`/`network_error` 属于网络抖动，按 1/4 退避（下限 1 秒）。一次成功或明确无结果（`empty`）即清零。状态只在进程内存，重启自动恢复；熔断中的源不发任何请求，在 `providers[]` 里标 `skipped.reason: "suspended"` 并带恢复时间戳 `until`。
+
+360（`so360`）：解析 HTML 结果页，`li.res-list` 取条目、`data-mdurl` 取真实落地页（`so.com/link` 中间页整条丢弃）；`count` 超过 10 时按 `pn` 串行翻页（最多 `SEARCH_MAX_PAGES` 页）；请求前拉一次首页取匿名服务端令牌（只缓存 name=value，1 小时过期，不含任何用户凭据、不落盘、不打日志）；验证码/风控页抛 `PROVIDER_BLOCKED`，明确无结果标 `empty`，结构变化抛 `PROVIDER_PARSE_FAILED`。
 
 一次搜索的所有 Provider 共享总截止 `SEARCH_DEADLINE_MS`（默认 15000），到点立即返回已得结果，未完成的标 `timeout`，不等待无视取消信号的实现。
 
@@ -130,11 +151,17 @@ Provider 支持矩阵：
   "chars": 1234,
   "truncated": false,
   "empty": false,
-  "parseLimited": false
+  "parseLimited": false,
+  "etag": "\"abc123\"",
+  "lastModified": null,
+  "textHash": "0a080719be9fbb82"
 }
 ```
 
 - `chars` 是**完整提取文本**的 Unicode 码点数量，不是截断后的长度；`truncated` 只有在实际截断时为 `true`。
+- `textHash` 是完整提取文本的 SHA-256 前 16 个十六进制字符，可用于判断两次抓取内容是否一致；`etag`/`lastModified` 来自响应头，用于条件请求。
+- 命中缓存时额外带 `cached: true`、`cachedAt`（毫秒时间戳）与 `ageSeconds`；缓存不可用时带 `cacheAvailable: false`（仍正常抓取，只是不读写缓存）。
+- 使用 `offset`/`limit` 分片读取长文时，额外返回 `offset` 与 `limit` 回显；两者与 `chars`、`excerpts[].start/end` 使用同一坐标系（完整提取文本的 UTF-16 下标）。
 - `parseLimited` 为 `true` 表示 HTML 结构解析触达标签/深度/节点预算，已改用有界线性降级；`text/plain` 与正常未超限页面为 `false`。
 - `publishedAt` 只从页面中明确且合法的 `meta`/`time datetime` 识别，识别不到就是 `null`，不猜测。
 - 支持 `text/html`、`application/xhtml+xml`、`text/plain`；其他内容类型（如 PDF、图片、JSON）明确报 `UNSUPPORTED_CONTENT_TYPE`。
@@ -146,6 +173,16 @@ Provider 支持矩阵：
 |---|---|---|
 | `url` | 是 | 公网 `http/https` URL（拒绝凭据、控制字符、非公网地址） |
 | `maxChars` | 否 | 200–40000 的整数，默认 8000 |
+| `offset` | 否 | 0–40000 的整数，默认 0；从完整提取文本的第几个字符开始 |
+| `limit` | 否 | 200–40000 的整数；分片长度，与 `offset` 配合读取长文 |
+| `refresh` | 否 | 布尔，默认 `false`；为 `true` 时跳过缓存读，强制重取 |
+
+缓存行为：
+
+- 页面正文与查询结果写入 `data/cache.db`（`node:sqlite`，WAL 模式），默认 TTL 7 天；过期条目用 `If-None-Match`/`If-Modified-Since` 条件请求续期，服务端返回 304 时只刷新时间戳并返回旧正文，返回 200 时覆盖。
+- 库体积超过 `SEARCH_CACHE_MAX_BYTES`（默认 200 MiB）时按最旧优先删到 80% 水位。
+- 缓存只含公开网页内容与查询参数，不含任何用户凭据或 Cookie；`SEARCH_CACHE=0` 可整体关闭（此时不建库、不写盘）。
+- 缓存全部是进程本地数据，删除 `data/` 目录即清空；缓存失效或损坏时自动降级为直连抓取，不影响正确性。
 
 ## 环境变量
 
@@ -167,6 +204,20 @@ Provider 支持矩阵：
 | `SEARCH_MAX_QUEUE` | `32` | 等待队列上限；队满报 `QUEUE_OVERLOADED` |
 | `SEARCH_MAX_MCP_INFLIGHT` | `16` | MCP 同时在飞请求上限；超出回 JSON-RPC `-32000` |
 | `SEARCH_DEADLINE_MS` | `15000` | 一次 `search` 的总时长上限，所有 Provider 共享；到点返回已得结果（100–600000 ms） |
+| `SEARCH_ENABLE_360` | `1` | 是否注册 360 搜索 Provider（`so360`）；`0`/`false` 关闭 |
+| `SEARCH_MAX_PAGES` | `3` | 360 搜索最大翻页数（1–5）；`count` 超过 10 时按 `pn` 串行翻页 |
+| `SEARCH_BREAKER_THRESHOLD` | `3` | 熔断阈值：同一 Provider 连续失败多少次后暂停（1–20） |
+| `SEARCH_BREAKER_BASE_MS` | `600000` | 熔断初始退避（10 分钟），每次翻倍（1000–86400000 ms） |
+| `SEARCH_BREAKER_MAX_MS` | `3600000` | 熔断退避上限（1 小时，1000–86400000 ms） |
+| `SEARCH_COOKIE_TTL_MS` | `3600000` | 360 匿名令牌缓存时长（1 小时，1000–86400000 ms） |
+| `SEARCH_CACHE` | `1` | 是否启用本地缓存；`0`/`false` 关闭并整体降级 |
+| `SEARCH_CACHE_DB` | `<仓库>/data/cache.db` | 缓存库路径；测试与多实例必须显式指定 |
+| `SEARCH_CACHE_TTL_MS` | `604800000` | 页面缓存 TTL（7 天，1000–365 天） |
+| `SEARCH_QUERY_CACHE_TTL_MS` | `1800000` | 查询结果缓存 TTL（30 分钟，1000–7 天） |
+| `SEARCH_CACHE_MAX_BYTES` | `209715200` | 缓存逻辑占用上限（200 MiB，最小 1 MiB）；超限按最旧删到 80% |
+| `SEARCH_MAX_VARIANTS` | `5` | `queries` 多变体数量上限（1–10） |
+| `SEARCH_MAX_READ` | `3` | `read` 参数上限（1–10） |
+| `SEARCH_READ_DEFAULT` | `2` | `depth=deep` 时默认读取条数（1–10） |
 | `SEARCH_USER_AGENT` | Chrome 158 UA | 出站 User-Agent |
 | `BRAVE_API_KEY` | 无 | Brave Search API Key；仅配置后启用 Brave Provider |
 | `SEARCH_BRAVE_MAX_RETRIES` | `2` | Brave 5xx 最大重试次数（0–4） |
@@ -208,8 +259,10 @@ Brave LLM Context 是搜索上下文接口，**不是指定 URL 的通用抓取�
 
 - 保留工具名 `search`、`fetch` 与原有参数 `query`、`count`、`provider`、`url`、`maxChars`。
 - 保留 `search` 返回的 `query`/`provider`/`results`（结果含 `title`/`url`/`snippet`）与 `fetch` 返回的 `url`/`text`/`chars`/`truncated`。
-- 新增字段均为增量：结果增加 `rank`/`publishedAt`/`engines`/`score`/`scoreBreakdown`/可选 `content`；`search` 增加 `attempts`/`providers`/`status`/`ignoredParams`；`fetch` 增加 `finalUrl`/`title`/`status`/`contentType`/`publishedAt`/`empty`/`parseLimited`。
+- 新增字段均为增量：结果增加 `rank`/`publishedAt`/`engines`/`score`/`scoreBreakdown`/可选 `content`/可选 `excerpts`/可选 `textHash`；`search` 增加 `attempts`/`providers`/`status`/`ignoredParams`/可选 `queries`/`depth`/`read`/`cached`；`fetch` 增加 `finalUrl`/`title`/`status`/`contentType`/`publishedAt`/`empty`/`parseLimited`/`etag`/`lastModified`/`textHash`/可选 `offset`/`limit`/`cached`/`cachedAt`/`ageSeconds`/`cacheAvailable`。
+- 新增参数均为可选：`search` 的 `queries`/`depth`/`read`/`includeDomains`/`excludeDomains`/`exactMatch`，`fetch` 的 `offset`/`limit`/`refresh`；`query` 由必填改为与 `queries` 二选一，其余旧参数语义不变。
 - 语义变更（P1 起）：`search.provider` 改为「贡献最高分的引擎 id」，不再表示「首个成功返回的源」；结果顺序由融合分数决定，不再是单一源的原始排名。
+- 缓存字段（`cached`/`cachedAt`/`ageSeconds`）只在命中时出现，不命中时与旧版返回完全一致，旧调用方无需改动。
 - MCP 协议双兼容：
   - **协议纪元识别规则**：`initialize` 固定走旧版握手路径；`server/discover` 固定走现代协议路径；其余请求只有在 `params._meta` 含有以 `io.modelcontextprotocol/` 为前缀的现代命名空间字段时，才按现代协议校验。只有旧版 `params._meta.progressToken`（或空/其他旧版 `_meta`）的请求保持旧版处理，不会触发现代协议校验；`_meta` 不是对象时返回 `-32602`。现代请求一旦出现现代命名空间字段，就按现代协议严格校验，缺失版本/能力或版本不支持时明确拒绝，不会静默降级为旧版。
   - **旧版握手协议**：`initialize` 必须提供非空字符串 `protocolVersion`、对象 `capabilities`、包含非空 `name`/`version` 的对象 `clientInfo`（缺失或类型错误返回 `-32602`，不限制扩展字段）；版本协商支持 `2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`，格式合法但未列出的版本返回最新旧版。支持 `notifications/initialized`、`ping`（返回 `{}`）、`tools/list`、`tools/call`、`notifications/cancelled`；旧版合法支持 `params._meta.progressToken`（含 `ping` 也保持旧版成功，不发送进度通知），旧版结果保持原结构，不加入 `resultType`、`_meta` serverInfo、`ttlMs` 或 `cacheScope`。
@@ -279,8 +332,12 @@ npm test        # 离线测试，不访问真实公网
 
 - **代理**：为保证目标 IP 固定，本版本不支持代理；`SEARCH_PROXY` 仅产生忽略警告。所在网络必须走代理时本服务不适用。
 - **HTML 提取**：零依赖启发式无法达到浏览器 DOM/Readability 水平，复杂或纯 JS 渲染页面可能提取偏少/为空；结构解析达到标签/深度/节点预算时会标记线性降级（不保证完整提取）。不保证所有页面成功。
-- **Brave 与搜索 Provider**：Brave 的参数/响应/重试/脱敏由假传输测试覆盖，未使用真实付费 Key 做线上请求；Bing/DuckDuckGo 解析由固定 fixture 测试，真实页面改版会返回 `PROVIDER_PARSE_FAILED`，只影响该源而不影响整次查询，需要持续维护解析器。
+- **Brave 与搜索 Provider**：Brave 的参数/响应/重试/脱敏由假传输测试覆盖，未使用真实付费 Key 做线上请求；Bing/DuckDuckGo/360 解析由固定 fixture 测试，真实页面改版会返回 `PROVIDER_PARSE_FAILED`，只影响该源而不影响整次查询，需要持续维护解析器。
+- **360 搜索**：只用 HTML 结果页与匿名服务端令牌，不登录、不处理个人 Cookie；反爬策略可能随时收紧，被拦截时抛 `PROVIDER_BLOCKED` 并计入熔断，不会伪装成无结果。`so360` 的结果页常夹带站内聚合页（如 `tv.360kan.com`），服务只做 URL 规范化，不过滤站点类型。
 - **融合排序是启发式**：加权 RRF、词法覆盖率与时效分都是零依赖规则，不是学习排序；不保证比单源原始排名更符合语义相关性，只保证多源共识优先与结果可解释（`scoreBreakdown` 可逐项复核）。
+- **摘录定位是字面匹配**：`excerpts` 用查询分词（拉丁按词、中文 2-gram）在提取后正文里找命中密集窗口，不做语义匹配；查询词在正文里没有字面出现时就不返回摘录（不编造）。
+- **缓存与一致性**：查询缓存按 query+参数键，同一查询 30 分钟内直接复用同一份结果（`cached: true`）；`depth=deep` 不走查询缓存，避免读过期正文。需要最新结果时 `fetch` 传 `refresh: true`，`search` 可换查询词或等待 TTL 过期。
+- **熔断是进程内状态**：重启进程即清零；多实例之间不共享熔断状态。
 - **现代 MCP 能力**：现代协议只实现 `server/discover`、`tools/list`、`tools/call` 与取消通知，不支持 `ping`（仅旧版协议保留 `ping`）；不声明 resources/prompts/elicitation/sampling/subscriptions，不实现 `input_required` 多轮交互，也不发送 `progressToken` 进度通知；只支持 stdio 传输。
 - **压缩编码**：支持 gzip/deflate/br；zstd 等未知编码明确拒绝。
 - **TLS**：使用 Node 默认 CA 与证书校验，不支持自定义 CA；证书无效报 `TLS_ERROR`。
@@ -289,7 +346,7 @@ npm test        # 离线测试，不访问真实公网
 ## 更新与卸载
 
 - **更新**：在本目录 `git pull`，运行 `npm run check && npm test`；已连接的 Agent 需重连 MCP 进程才会加载新代码。若修改了环境变量，重启 MCP 客户端。
-- **卸载**：从各 Agent 的 MCP 配置里删除 `search` 条目并关闭对应进程；确认没有进程使用后删除本目录（无独立服务、无数据库、无缓存目录）。
+- **卸载**：从各 Agent 的 MCP 配置里删除 `search` 条目并关闭对应进程；确认没有进程使用后删除本目录。缓存库在 `data/cache.db`（已 gitignore），随目录一起删除即可；没有独立服务、系统服务或外部数据库。
 
 ## 来源与维护
 

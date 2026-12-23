@@ -14,8 +14,15 @@ export function fixture(name) {
   return fs.readFileSync(path.join(FIXTURES, name), 'utf8');
 }
 
+// 测试默认关闭缓存，避免在仓库里留下 data/cache.db；需要缓存的用例显式传 SEARCH_CACHE=1 与临时库路径。
 export function testConfig(env = {}) {
-  return loadConfig({ SEARCH_TIMEOUT_MS: '5000', SEARCH_IDLE_TIMEOUT_MS: '1000', SEARCH_DNS_TIMEOUT_MS: '1000', ...env });
+  return loadConfig({
+    SEARCH_TIMEOUT_MS: '5000',
+    SEARCH_IDLE_TIMEOUT_MS: '1000',
+    SEARCH_DNS_TIMEOUT_MS: '1000',
+    SEARCH_CACHE: '0',
+    ...env,
+  });
 }
 
 export async function startHttpServer(handler) {

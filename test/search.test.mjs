@@ -223,7 +223,7 @@ test('Brave 可选 Provider：未配置 Key 不注册、不发请求；配置后
   assert.equal(noKeyConfig.braveEnabled, false);
   const noKeyTransport = fakeTransport('{}', { contentType: 'application/json' });
   const noKeyService = createSearchService({ config: noKeyConfig, transport: noKeyTransport });
-  assert.deepEqual(noKeyService.providerIds(), ['bing', 'ddg', 'ddg-lite']);
+  assert.deepEqual(noKeyService.providerIds(), ['bing', 'ddg', 'ddg-lite', 'so360']);
   await assert.rejects(() => noKeyService.search({ query: 'q', provider: 'brave' }), (error) => error.code === 'BRAVE_API_KEY_MISSING');
   assert.equal(noKeyTransport.calls.length, 0);
 
@@ -248,7 +248,7 @@ test('Brave 可选 Provider：未配置 Key 不注册、不发请求；配置后
   }), { contentType: 'application/json' });
   const logs = [];
   const service = createSearchService({ config, transport, logger: (line) => logs.push(line) });
-  assert.deepEqual(service.providerIds(), ['bing', 'ddg', 'ddg-lite', 'brave']);
+  assert.deepEqual(service.providerIds(), ['bing', 'ddg', 'ddg-lite', 'so360', 'brave']);
   const out = await service.search({
     query: 'brave test', count: 2, provider: 'brave', country: 'US', searchLang: 'zh-CN', freshness: 'day',
   });

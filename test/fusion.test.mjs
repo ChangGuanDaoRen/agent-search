@@ -1,7 +1,8 @@
 // 融合排序：加权 RRF、跨源去重合并、共识/词法/时效加分与截断。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fuse, lexicalCoverage, queryTokens, recencyFactor } from '../src/search/fusion.mjs';
+import { fuse, lexicalCoverage, recencyFactor } from '../src/search/fusion.mjs';
+import { queryTokens } from '../src/content/tokens.mjs';
 
 const NOW = Date.parse('2026-12-22T00:00:00Z');
 

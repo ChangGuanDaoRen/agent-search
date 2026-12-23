@@ -221,7 +221,7 @@ test('createApp：search 返回统一结构，fetch 校验与转发；工具注�
 
 test('真实 stdio 子进程：初始化/tools/list/错误分类、通知无回复、stdout 只有 JSON-RPC、stdin 关闭正常退出', async () => {
   const child = spawn(process.execPath, [SERVER], {
-    env: { ...process.env, BRAVE_API_KEY: '', SEARCH_TIMEOUT_MS: '2000' },
+    env: { ...process.env, BRAVE_API_KEY: '', SEARCH_TIMEOUT_MS: '2000', SEARCH_CACHE: '0' },
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -640,7 +640,7 @@ test('新旧协议共存：legacy initialize 不影响现代请求的逐请求�
 
 test('真实 stdio 子进程：现代协议 discover/list/ping/工具失败/版本错误与旧版 initialize 同时可用', async () => {
   const child = spawn(process.execPath, [SERVER], {
-    env: { ...process.env, BRAVE_API_KEY: '', SEARCH_TIMEOUT_MS: '2000' },
+    env: { ...process.env, BRAVE_API_KEY: '', SEARCH_TIMEOUT_MS: '2000', SEARCH_CACHE: '0' },
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });

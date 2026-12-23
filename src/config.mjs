@@ -1,4 +1,7 @@
 // 集中解析环境变量并校验；非法值启动即报错，不静默降级。
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
 export class ConfigError extends Error {
   constructor(message) {
     super(message);
@@ -10,6 +13,9 @@ export const SERVER_NAME = 'search';
 export const SERVER_VERSION = '1.1.0';
 
 export const DEFAULT_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
+
+// 缓存库默认落在仓库内 data/ 目录（2026-12-22 用户指定，不用 ~/.cache）。
+export const DEFAULT_CACHE_DB = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'data', 'cache.db');
 
 export const DEFAULTS = Object.freeze({
   requestTimeoutMs: 12000,
@@ -34,6 +40,25 @@ export const DEFAULTS = Object.freeze({
   maxMcpInflight: 16,
   // 一次 search 的总时长上限：所有 Provider 共享，到点即返回已得结果。
   searchDeadlineMs: 15000,
+  // 360 搜索：分页、匿名 cookie 预热与熔断。
+  so360Enabled: true,
+  maxPages: 3,
+  breakerThreshold: 3,
+  breakerBaseMs: 600000,
+  breakerMaxMs: 3600000,
+  cookieTtlMs: 3600000,
+  // 缓存：默认开；测试用 SEARCH_CACHE=0 关闭，库路径由用户指定。
+  cacheEnabled: true,
+  cacheDb: DEFAULT_CACHE_DB,
+  cacheTtlMs: 7 * 86400000,
+  queryCacheTtlMs: 30 * 60 * 1000,
+  cacheMaxBytes: 200 * 1024 * 1024,
+  // 深度档、摘录与查询变体。
+  maxVariants: 5,
+  maxRead: 3,
+  readDefault: 2,
+  excerptWindow: 320,
+  excerptMax: 3,
   braveMaxRetries: 2,
   braveRetryBaseMs: 300,
   braveMaxTokens: 4096,
@@ -50,6 +75,15 @@ function parsePositiveInt(env, name, fallback, { min = 1, max = Number.MAX_SAFE_
     throw new ConfigError(`${name} 超出范围（${min}-${max}），收到：${text}`);
   }
   return value;
+}
+
+function parseFlag(env, name, fallback) {
+  const raw = env[name];
+  if (raw === undefined || String(raw).trim() === '') return fallback;
+  const text = String(raw).trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(text)) return true;
+  if (['0', 'false', 'no', 'off'].includes(text)) return false;
+  throw new ConfigError(`${name} 只接受 1/0、true/false、yes/no、on/off，收到：${text}`);
 }
 
 /** 解析并校验配置；BRAVE_API_KEY 只保存，不写入日志或错误信息。 */
@@ -77,6 +111,22 @@ export function loadConfig(env = process.env) {
     maxQueueSize: parsePositiveInt(env, 'SEARCH_MAX_QUEUE', DEFAULTS.maxQueueSize, { min: 0, max: 1000 }),
     maxMcpInflight: parsePositiveInt(env, 'SEARCH_MAX_MCP_INFLIGHT', DEFAULTS.maxMcpInflight, { min: 1, max: 1000 }),
     searchDeadlineMs: parsePositiveInt(env, 'SEARCH_DEADLINE_MS', DEFAULTS.searchDeadlineMs, { min: 100, max: 600000 }),
+    so360Enabled: parseFlag(env, 'SEARCH_ENABLE_360', DEFAULTS.so360Enabled),
+    maxPages: parsePositiveInt(env, 'SEARCH_MAX_PAGES', DEFAULTS.maxPages, { min: 1, max: 5 }),
+    breakerThreshold: parsePositiveInt(env, 'SEARCH_BREAKER_THRESHOLD', DEFAULTS.breakerThreshold, { min: 1, max: 20 }),
+    breakerBaseMs: parsePositiveInt(env, 'SEARCH_BREAKER_BASE_MS', DEFAULTS.breakerBaseMs, { min: 1000, max: 86400000 }),
+    breakerMaxMs: parsePositiveInt(env, 'SEARCH_BREAKER_MAX_MS', DEFAULTS.breakerMaxMs, { min: 1000, max: 86400000 }),
+    cookieTtlMs: parsePositiveInt(env, 'SEARCH_COOKIE_TTL_MS', DEFAULTS.cookieTtlMs, { min: 1000, max: 86400000 }),
+    cacheEnabled: parseFlag(env, 'SEARCH_CACHE', DEFAULTS.cacheEnabled),
+    cacheDb: String(env.SEARCH_CACHE_DB ?? '').trim() || DEFAULTS.cacheDb,
+    cacheTtlMs: parsePositiveInt(env, 'SEARCH_CACHE_TTL_MS', DEFAULTS.cacheTtlMs, { min: 1000, max: 365 * 86400000 }),
+    queryCacheTtlMs: parsePositiveInt(env, 'SEARCH_QUERY_CACHE_TTL_MS', DEFAULTS.queryCacheTtlMs, { min: 1000, max: 7 * 86400000 }),
+    cacheMaxBytes: parsePositiveInt(env, 'SEARCH_CACHE_MAX_BYTES', DEFAULTS.cacheMaxBytes, { min: 1024 * 1024, max: 4 * 1024 * 1024 * 1024 }),
+    maxVariants: parsePositiveInt(env, 'SEARCH_MAX_VARIANTS', DEFAULTS.maxVariants, { min: 1, max: 10 }),
+    maxRead: parsePositiveInt(env, 'SEARCH_MAX_READ', DEFAULTS.maxRead, { min: 1, max: 10 }),
+    readDefault: parsePositiveInt(env, 'SEARCH_READ_DEFAULT', DEFAULTS.readDefault, { min: 1, max: 10 }),
+    excerptWindow: DEFAULTS.excerptWindow,
+    excerptMax: DEFAULTS.excerptMax,
     braveMaxRetries: parsePositiveInt(env, 'SEARCH_BRAVE_MAX_RETRIES', DEFAULTS.braveMaxRetries, { min: 0, max: 4 }),
     braveRetryBaseMs: parsePositiveInt(env, 'SEARCH_BRAVE_RETRY_BASE_MS', DEFAULTS.braveRetryBaseMs, { min: 1, max: 60000 }),
     braveMaxTokens: parsePositiveInt(env, 'SEARCH_BRAVE_MAX_TOKENS', DEFAULTS.braveMaxTokens, { min: 256, max: 32768 }),

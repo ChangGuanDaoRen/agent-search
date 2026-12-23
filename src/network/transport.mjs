@@ -227,6 +227,18 @@ export function createTransport({
             });
             return;
           }
+          if (options.headersOnly === true) {
+            // 只要响应头（例如匿名 cookie 预热）：拿到头立即销毁连接，不读、不聚合 body
+            try { response.destroy(); } catch { /* ignore */ }
+            finish(resolve, {
+              statusCode: status,
+              headers: response.headers,
+              body: Buffer.alloc(0),
+              contentType: headerValue(response.headers, 'content-type'),
+              finalUrl: url.toString(),
+            });
+            return;
+          }
           let rawType = '';
           try {
             rawType = assertAllowedContentType(response.headers, allowedTypes, {

@@ -1,31 +1,12 @@
 // 结果融合：跨 Provider 去重、加权 RRF、共识与词法加分、排序与截断。
 import { canonicalKey, cleanText } from './normalize.mjs';
+import { queryTokens } from '../content/tokens.mjs';
 
 const RRF_K = 60;
 const W_LEXICAL = 0.3;
 const W_CONSENSUS = 0.1;
 const W_RECENCY = 0.05;
 const DAY_MS = 86400000;
-const CJK_RUN = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/g;
-const LATIN_RUN = /[0-9a-z]+/g;
-
-/** 查询切词：拉丁按词（长度 >= 2），中文按 2-gram；只用于词法覆盖率，不参与请求。 */
-export function queryTokens(query) {
-  const text = String(query ?? '').toLowerCase();
-  const tokens = new Set();
-  for (const match of text.matchAll(LATIN_RUN)) {
-    if (match[0].length >= 2) tokens.add(match[0]);
-  }
-  for (const match of text.matchAll(CJK_RUN)) {
-    const chars = [...match[0]];
-    if (chars.length === 1) {
-      tokens.add(chars[0]);
-      continue;
-    }
-    for (let i = 0; i + 1 < chars.length; i += 1) tokens.add(chars[i] + chars[i + 1]);
-  }
-  return [...tokens];
-}
 
 function haystackOf(entry) {
   return `${entry.title}\n${entry.snippet}\n${entry.url}`.toLowerCase();
@@ -65,9 +46,13 @@ function compareEntries(a, b) {
 /**
  * 融合多 Provider 的结果。
  * collected: [{ id, weight, results }]，results 为各 Provider 已规范化的结果数组。
+ * options.filter：条目级过滤（域名、精确短语），在打分与截断之前生效。
+ * options.lexical=false 时不做词法加分（depth=fast）。
  * 返回 { results, provider }；provider 是贡献分最高的引擎 id（无结果时为空字符串）。
  */
-export function fuse(collected, { count = 8, query = '', now = Date.now() } = {}) {
+export function fuse(collected, {
+  count = 8, query = '', now = Date.now(), filter = null, lexical = true,
+} = {}) {
   const groups = new Map();
   const order = [];
 
@@ -114,13 +99,21 @@ export function fuse(collected, { count = 8, query = '', now = Date.now() } = {}
     });
   }
 
-  const scored = order.map((key) => {
+  const eligible = typeof filter === 'function'
+    ? order.filter((key) => filter(groups.get(key)))
+    : order;
+
+  const scored = eligible.map((key) => {
     const entry = groups.get(key);
     const rrf = entry.contributions.reduce((sum, item) => sum + item.rrf, 0);
-    const lexical = W_LEXICAL * lexicalCoverage(query, entry);
+    const lexicalScore = lexical ? W_LEXICAL * lexicalCoverage(query, entry) : 0;
     const consensus = W_CONSENSUS * Math.max(0, entry.engines.length - 1);
     const recency = W_RECENCY * recencyFactor(entry.publishedAt, now);
-    return { ...entry, score: rrf + lexical + consensus + recency, breakdown: { rrf, lexical, consensus, recency } };
+    return {
+      ...entry,
+      score: rrf + lexicalScore + consensus + recency,
+      breakdown: { rrf, lexical: lexicalScore, consensus, recency },
+    };
   });
   scored.sort(compareEntries);
   const limited = scored.slice(0, Math.max(1, count));

@@ -5,7 +5,7 @@
 ## 硬约束
 
 - Node.js >= 22，零第三方依赖，只用 Node 内置模块，ES Modules（全部 `.mjs`）。
-- 只提供 `search` 与 `fetch` 两个只读工具；不执行页面脚本、不处理登录态/Cookie、不提供浏览器自动化、点击、填表、截图，也不加入 LLM 总结或自主研究逻辑。
+- 只提供 `search` 与 `fetch` 两个只读工具；不执行页面脚本、不处理用户登录态或用户 Cookie、不提供浏览器自动化、点击、填表、截图，也不加入 LLM 总结或自主研究逻辑。唯一例外：`so360` 会先请求 360 首页，读取服务端下发的**匿名单值令牌**（只保留 `name=value`，1 小时过期，仅放进程内存，不落盘、不打日志、不混入用户凭据），用于提升结果页可解析率。
 - 所有出站请求必须走 `src/network/transport.mjs`：URL 校验 → `resolvePublicTarget`（全部 DNS 记录校验并固定连接 IP）→ `http`/`https` 请求；禁止绕过统一传输层，禁止回退到 `fetch` 默认解析、curl 或代理。
 - 安全策略只能强化不能放宽：`src/network/policy.mjs` 的 IANA 非全球可路由地址段、IPv4-mapped `::ffff:0:0/96` 整段拒绝、NAT64 内嵌 IPv4 完整判断、重定向逐跳校验、TLS 证书校验（`rejectUnauthorized: true`）都不是可选项。
 - 响应必须通过 `src/network/body.mjs` 流式读取并强制两层字节上限：原始网络字节（解压前 `maxWireBytes`）与解压后字节（`maxBytes`）；不允许先聚合完整响应再检查；Content-Length 只能用于提前拒绝，不能替代实际计数。
@@ -28,14 +28,20 @@
 | `src/network/policy.mjs` | URL 语法校验、IP 分类（IANA CIDR）、DNS 全量校验与目标地址返回 |
 | `src/network/transport.mjs` | `http`/`https` 统一传输、DNS 固定 lookup、逐跳重定向、并发限制器 |
 | `src/network/body.mjs` | 内容类型白名单、原始字节与解压后字节双上限、gzip/deflate/br 解码、超时与取消 |
-| `src/search/index.mjs` | Provider 注册、参数校验、编排 scheduler + fusion、失败原因汇总 |
+| `src/search/index.mjs` | Provider 注册、参数校验、多变体编排、融合与过滤、深度读取、查询缓存、失败原因汇总 |
 | `src/search/scheduler.mjs` | 能力闸、并行执行、统一总截止、熔断钩子与逐源 outcome 归集 |
-| `src/search/fusion.mjs` | 跨源去重合并、加权 RRF、共识/词法/时效加分与截断 |
+| `src/search/fusion.mjs` | 跨源去重合并、加权 RRF、共识/词法/时效加分、融合后域名与短语过滤 |
 | `src/search/normalize.mjs` | 统一结果结构、URL 规范化、去重键 `canonicalKey`、排名与 `publishedAt` |
+| `src/search/breaker.mjs` | 连续失败熔断与指数退避（仅进程内存，成功/无结果即清零） |
+| `src/search/deep.mjs` | `depth=deep` 时并行读取前 N 条正文并附加 `excerpts`/`textHash`（单条失败不影响整次） |
 | `src/search/providers/contract.mjs` | Provider 契约、能力位（`timeRange`/`locale`/`weight`）与能力表 |
-| `src/search/providers/*.mjs` | `bing`、`ddg`、`ddg-lite` 与可选 `brave`（LLM Context） |
+| `src/search/providers/*.mjs` | `bing`、`ddg`、`ddg-lite`、`so360` 与可选 `brave`（LLM Context） |
+| `src/cache/key.mjs` | URL 与查询的缓存键（URL 走 `canonicalKey` 归一） |
+| `src/cache/store.mjs` | `node:sqlite` 缓存库：pages/queries 两表、TTL、条件请求续期、按逻辑体积清理、FTS5 可选降级 |
 | `src/content/html.mjs` | HTML 实体解码（十进制/十六进制/非 BMP）、标签/属性解析、class 匹配 |
-| `src/content/extract.mjs` | 单次扫描栈式解析、资源预算与线性降级、正文容器识别、标题/日期/正文提取与 `fetchPage` |
+| `src/content/tokens.mjs` | 查询切词（拉丁按词、中文 2-gram），只用于词法覆盖与摘录定位 |
+| `src/content/excerpt.mjs` | 在完整提取文本中定位命中密集、互不重叠的窗口（UTF-16 偏移） |
+| `src/content/extract.mjs` | 单次扫描栈式解析、资源预算与线性降级、正文容器识别、标题/日期/正文提取、缓存读写与分片、`fetchPage` |
 | `test/` | 本地安全、网络、搜索、正文与 MCP 协议测试；`test/fixtures/` 为离线 fixture |
 | `scripts/check.mjs` | 零依赖语法检查 |
 | `.github/workflows/test.yml` | Node 22/24/26 × Windows/Linux/macOS CI（`contents: read`，checkout 不保留凭据） |
@@ -47,4 +53,7 @@
 - 搜索默认并行执行免费 Provider，按加权 RRF 融合；`search.provider` 是「贡献最高分的引擎 id」（不再表示首个成功返回的源），结果顺序由融合分数决定。付费 Provider（`kind: "paid-optional"`）不参与默认并行，只在显式 `provider` 或免费源全部没有结果时兜底调用，避免默认产生费用。
 - 能力闸照 SearXNG 口径：某参数只有部分 Provider 支持时，只跳过不支持的 Provider 并记 `skipped`；全员都不支持时照常请求并在顶层 `ignoredParams` 报告。
 - 任何新的请求参数必须在 `config.mjs` 或 Provider 校验中严格校验；不支持的参数要记录在 `ignoredParams`，不能伪造过滤效果。
+- 缓存（`src/cache/`）只用 `node:sqlite`，默认路径 `<仓库>/data/cache.db`（已 gitignore）；测试必须显式指定临时路径或 `SEARCH_CACHE=0`，不得在仓库留下库文件。缓存只存公开网页正文与查询参数，禁止写入用户凭据、登录态或 Cookie；缓存不可用时必须整体降级为直连，不能因缓存失败让 `search`/`fetch` 失败。
+- 熔断（`breaker.mjs`）状态只放进程内存，不持久化、不跨实例共享；被熔断的 Provider 不发任何请求，必须在 `providers[]` 里标 `skipped.reason: "suspended"` 并带 `until`，不能静默跳过。
+- 摘录（`excerpt.mjs`）只做字面匹配，不编造未命中的片段；`start`/`end` 必须是完整提取文本的 UTF-16 下标，与 `fetch` 的 `offset`/`limit` 同一坐标系，能直接 `text.slice` 复现。
 - 新增网络行为必须补安全测试，至少验证实际连接目标而不是只测语法函数。
