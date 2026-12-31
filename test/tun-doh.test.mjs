@@ -213,3 +213,137 @@ test('queryTunDoh：响应超限、非 JSON 类型与代理拒绝 CONNECT 都 fa
     (error) => error.code === 'DNS_LOOKUP_FAILED' && /拒绝 CONNECT：HTTP 502/.test(error.message),
   );
 });
+
+async function startFlakyProxy(upstreamPort, dropCount) {
+  let connects = 0;
+  const sockets = new Set();
+  const server = http.createServer((req, res) => {
+    res.writeHead(405);
+    res.end();
+  });
+  server.on('connect', (req, clientSocket, head) => {
+    connects += 1;
+    if (connects <= dropCount) {
+      clientSocket.destroy();
+      return;
+    }
+    const upstream = net.connect(upstreamPort, '127.0.0.1', () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head?.length) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    sockets.add(clientSocket);
+    sockets.add(upstream);
+    const drop = () => { clientSocket.destroy(); upstream.destroy(); };
+    upstream.on('error', drop);
+    clientSocket.on('error', drop);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    url: `http://127.0.0.1:${server.address().port}`,
+    connects: () => connects,
+    async close() {
+      for (const socket of sockets) socket.destroy();
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+test('queryTunDoh：连接被重置后在总超时内重试并成功', async (t) => {
+  const doh = await startDoh((req, res) => {
+    const url = new URL(req.url, 'https://localhost');
+    const type = url.searchParams.get('type');
+    const answers = type === 'AAAA' ? [] : [{ name: 'cn.bing.com.', type: 1, data: '150.171.28.10' }];
+    res.writeHead(200, { 'content-type': 'application/dns-json' });
+    res.end(JSON.stringify({ Status: 0, Answer: answers }));
+  });
+  // A 与 AAAA 各被重置一次后再放行
+  const proxy = await startFlakyProxy(doh.port, 2);
+  t.after(() => proxy.close());
+  t.after(() => doh.close());
+
+  const records = await queryTunDoh('cn.bing.com', {
+    proxyUrl: proxy.url,
+    dohUrl: `https://localhost:${doh.port}/dns-query`,
+    tlsOptions: { ca: CERT },
+    timeoutMs: 4000,
+  });
+  assert.deepEqual(records, [{ address: '150.171.28.10', family: 4 }]);
+  assert.equal(proxy.connects(), 4);
+});
+
+async function startRoutingConnectProxy() {
+  const seen = [];
+  const sockets = new Set();
+  const server = http.createServer((req, res) => {
+    res.writeHead(405);
+    res.end();
+  });
+  server.on('connect', (req, clientSocket, head) => {
+    seen.push(req.url);
+    const upstreamPort = Number(String(req.url).split(':').pop());
+    const upstream = net.connect(upstreamPort, '127.0.0.1', () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head?.length) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    sockets.add(clientSocket);
+    sockets.add(upstream);
+    const drop = () => { clientSocket.destroy(); upstream.destroy(); };
+    upstream.on('error', drop);
+    clientSocket.on('error', drop);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    url: `http://127.0.0.1:${server.address().port}`,
+    seen,
+    async close() {
+      for (const socket of sockets) socket.destroy();
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+test('queryTunDoh：主固定 DoH 端点失败时切换到备用固定端点', async (t) => {
+  let primaryHits = 0;
+  const primary = await startDoh((req, res) => {
+    primaryHits += 1;
+    res.writeHead(503, { 'content-type': 'application/dns-json' });
+    res.end('{"Status":2}');
+  });
+  const secondaryQueries = [];
+  const secondary = await startDoh((req, res) => {
+    const url = new URL(req.url, 'https://localhost');
+    const name = url.searchParams.get('name');
+    const type = url.searchParams.get('type');
+    secondaryQueries.push(type);
+    const answers = type === 'AAAA' ? [] : [{ name: `${name}.`, type: 1, data: '150.171.28.10' }];
+    res.writeHead(200, { 'content-type': 'application/dns-json' });
+    res.end(JSON.stringify({ Status: 0, Answer: answers }));
+  });
+  const proxy = await startRoutingConnectProxy();
+  t.after(() => proxy.close());
+  t.after(() => primary.close());
+  t.after(() => secondary.close());
+
+  const records = await queryTunDoh('cn.bing.com', {
+    proxyUrl: proxy.url,
+    dohUrls: [
+      `https://localhost:${primary.port}/dns-query`,
+      `https://localhost:${secondary.port}/dns-query`,
+    ],
+    tlsOptions: { ca: CERT },
+    timeoutMs: 4000,
+    maxAttempts: 3,
+  });
+  assert.deepEqual(records, [{ address: '150.171.28.10', family: 4 }]);
+  assert.equal(primaryHits, 2);
+  assert.deepEqual(secondaryQueries.sort(), ['A', 'AAAA']);
+  for (const target of proxy.seen) {
+    assert.ok(target === `localhost:${primary.port}` || target === `localhost:${secondary.port}`);
+  }
+});

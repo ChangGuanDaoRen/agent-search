@@ -6,6 +6,7 @@ import tls from 'node:tls';
 import { AppError, isAbortError } from '../errors.mjs';
 
 export const DEFAULT_DOH_URL = 'https://cloudflare-dns.com/dns-query';
+export const DEFAULT_DOH_URLS = Object.freeze(['https://cloudflare-dns.com/dns-query', 'https://dns.google/resolve']);
 const DOH_TIMEOUT_MS = 6000;
 const MAX_DOH_RESPONSE_BYTES = 64 * 1024;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
@@ -146,7 +147,7 @@ function requestDohType(dohUrl, hostname, type, { proxy, signal, timeoutMs, tlsO
     connectReq.on('connect', (connectResponse, socket, head) => {
       tunnelSocket = socket;
       if (connectResponse.statusCode < 200 || connectResponse.statusCode >= 300) {
-        fail(new AppError('DNS_LOOKUP_FAILED', `本地代理拒绝 CONNECT：HTTP ${connectResponse.statusCode}`));
+        fail(new AppError('DNS_LOOKUP_FAILED', `本地代理拒绝 CONNECT：HTTP ${connectResponse.statusCode}`, { retryable: [429, 502, 503, 504].includes(connectResponse.statusCode) }));
         return;
       }
       if (head?.length) socket.unshift(head);
@@ -175,7 +176,7 @@ function requestDohType(dohUrl, hostname, type, { proxy, signal, timeoutMs, tlsO
           response = res;
           const status = res.statusCode ?? 0;
           if (status !== 200) {
-            fail(new AppError('DNS_LOOKUP_FAILED', `DoH 返回 HTTP ${status}：${hostname}`));
+            fail(new AppError('DNS_LOOKUP_FAILED', `DoH 返回 HTTP ${status}：${hostname}`, { retryable: status === 429 || status >= 500 }));
             return;
           }
           const contentType = String(res.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
@@ -209,26 +210,93 @@ function requestDohType(dohUrl, hostname, type, { proxy, signal, timeoutMs, tlsO
   });
 }
 
+const RETRYABLE_DOH_CODES = new Set([
+  'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ECONNABORTED', 'EHOSTUNREACH', 'ENETUNREACH', 'EAI_AGAIN', 'UND_ERR_SOCKET',
+]);
+
+function isRetryableDohError(error, signal) {
+  if (isAbortError(error, signal) || error?.code === 'ABORTED') return false;
+  if (error?.retryable === true || error?.code === 'DNS_TIMEOUT') return true;
+  const causeCode = error?.cause?.code ?? error?.code;
+  if (RETRYABLE_DOH_CODES.has(String(causeCode))) return true;
+  const text = `${error?.message ?? ''} ${error?.cause?.message ?? ''}`;
+  return /ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|other side closed/i.test(text);
+}
+
+function delay(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new AppError('ABORTED', '请求已取消'));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new AppError('ABORTED', '请求已取消'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
+async function requestDohTypeWithRetry(endpoints, hostname, type, {
+  proxy, signal, timeoutMs, tlsOptions, maxAttempts,
+}) {
+  const deadline = Date.now() + Math.max(1, timeoutMs);
+  const attempts = Math.max(1, maxAttempts);
+  let lastError = null;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (signal?.aborted) throw new AppError('ABORTED', '请求已取消');
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    const dohUrl = endpoints[attempt % endpoints.length];
+    const attemptTimeout = Math.min(remaining, Math.max(1000, Math.ceil(timeoutMs / 2)));
+    try {
+      return await requestDohType(dohUrl, hostname, type, {
+        proxy, signal, timeoutMs: attemptTimeout, tlsOptions,
+      });
+    } catch (error) {
+      lastError = error;
+      if (!isRetryableDohError(error, signal) || attempt === attempts - 1) break;
+      const wait = Math.min(deadline - Date.now(), 150 * (attempt + 1));
+      if (wait > 0) await delay(wait, signal);
+    }
+  }
+  throw lastError ?? new AppError('DNS_TIMEOUT', `DoH 查询超时：${hostname}`);
+}
+
 /**
  * 通过回环 HTTP 代理访问固定 DoH，查询真实 A/AAAA 记录。
  * 代理只接触 DoH 主机，不解析或转发目标网站。
+ * 短暂网络错误（超时、ECONNRESET、代理/DoH 5xx）会在总超时内重试，
+ * 并在固定 DoH 端点之间切换；非临时错误直接 fail-closed。
  */
 export async function queryTunDoh(hostname, {
   proxyUrl,
   signal = null,
   timeoutMs = DOH_TIMEOUT_MS,
-  dohUrl = DEFAULT_DOH_URL,
+  dohUrl = null,
+  dohUrls = null,
   tlsOptions = {},
+  maxAttempts = 3,
 } = {}) {
   const proxy = parseLoopbackProxy(proxyUrl);
-  const parsedDoh = parseDohUrl(dohUrl);
+  const rawEndpoints = dohUrls ?? (dohUrl ? [dohUrl] : DEFAULT_DOH_URLS);
+  const endpoints = (Array.isArray(rawEndpoints) ? rawEndpoints : [rawEndpoints]).map(parseDohUrl);
+  if (endpoints.length === 0) {
+    throw new AppError('DNS_LOOKUP_FAILED', 'DoH 端点列表为空');
+  }
   const host = String(hostname ?? '').trim();
-  if (!host || /[\u0000-\u001f\u007f]/.test(host)) {
+  if (!host || /[\x00-\x1f\x7f]/.test(host)) {
     throw new AppError('DNS_LOOKUP_FAILED', 'DoH 查询缺少合法主机名');
   }
+  const options = { proxy, signal, timeoutMs, tlsOptions, maxAttempts };
   const [aRecords, aaaaRecords] = await Promise.all([
-    requestDohType(parsedDoh, host, 'A', { proxy, signal, timeoutMs, tlsOptions }),
-    requestDohType(parsedDoh, host, 'AAAA', { proxy, signal, timeoutMs, tlsOptions }),
+    requestDohTypeWithRetry(endpoints, host, 'A', options),
+    requestDohTypeWithRetry(endpoints, host, 'AAAA', options),
   ]);
   const records = [...aRecords, ...aaaaRecords];
   if (records.length === 0) {
