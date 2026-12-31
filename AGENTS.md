@@ -2,6 +2,8 @@
 
 独立的多 Agent 共用网页搜索与正文抓取 MCP 项目，不依赖 my-agent、pi 或任何第三方 npm 依赖。
 
+> 通用规则：当前Host加载的全局 `global/55-language-and-format.md`、`global/60-reporting-and-completion.md` 与 `global/70-user-preferences.md`；本文件只写项目特例。
+
 ## 硬约束
 
 - Node.js >= 22，零第三方依赖，只用 Node 内置模块，ES Modules（全部 `.mjs`）。
