@@ -63,6 +63,7 @@ export const DEFAULTS = Object.freeze({
   braveRetryBaseMs: 300,
   braveMaxTokens: 4096,
   braveContextThresholdMode: '',
+  tunProxyUrl: '',
 });
 
 function parsePositiveInt(env, name, fallback, { min = 1, max = Number.MAX_SAFE_INTEGER } = {}) {
@@ -75,6 +76,33 @@ function parsePositiveInt(env, name, fallback, { min = 1, max = Number.MAX_SAFE_
     throw new ConfigError(`${name} 超出范围（${min}-${max}），收到：${text}`);
   }
   return value;
+}
+
+function parseLoopbackProxy(raw) {
+  const text = String(raw ?? '').trim();
+  if (text === '') return '';
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new ConfigError(`SEARCH_TUN_PROXY 不是合法 URL：${text.slice(0, 80)}`);
+  }
+  if (url.protocol !== 'http:') {
+    throw new ConfigError(`SEARCH_TUN_PROXY 只接受 http:// 回环代理，收到：${url.protocol}`);
+  }
+  if (url.username !== '' || url.password !== '') {
+    throw new ConfigError('SEARCH_TUN_PROXY 不允许携带用户名或密码');
+  }
+  const hostname = url.hostname.toLowerCase();
+  if (!['127.0.0.1', 'localhost', '[::1]', '::1'].includes(hostname)) {
+    throw new ConfigError(`SEARCH_TUN_PROXY 只允许回环地址，收到：${hostname}`);
+  }
+  if (!url.port) throw new ConfigError('SEARCH_TUN_PROXY 必须显式写明端口');
+  if ((url.pathname && url.pathname !== '/') || url.search || url.hash) {
+    throw new ConfigError('SEARCH_TUN_PROXY 不能包含路径、查询或片段');
+  }
+  const normalizedHost = hostname === '[::1]' || hostname === '::1' ? '[::1]' : hostname;
+  return `http://${normalizedHost}:${url.port}`;
 }
 
 function parseFlag(env, name, fallback) {
@@ -133,6 +161,7 @@ export function loadConfig(env = process.env) {
     userAgent: String(env.SEARCH_USER_AGENT ?? '').trim() || DEFAULT_USER_AGENT,
     braveEnabled: false,
     braveApiKey: '',
+    tunProxyUrl: parseLoopbackProxy(env.SEARCH_TUN_PROXY),
     warnings,
   };
 

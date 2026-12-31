@@ -21,6 +21,9 @@ const IPV4_BLOCKED = [
   '240.0.0.0/4',
 ];
 
+export const FAKEIP_V4_CIDR = '198.18.0.0/15';
+export const FAKEIP_V6_CIDR = '2001:2::/48';
+
 const IPV6_BLOCKED = [
   '::/96',
   '64:ff9b:1::/48',
@@ -176,6 +179,51 @@ export function classifyAddress(address) {
   return { public: false, family: 0, reason: 'not_an_ip' };
 }
 
+/** 仅用于识别 TUN 的 fake-IP；普通请求仍必须把该地址当作非公网地址拒绝。 */
+export function isFakeIpAddress(address) {
+  const text = String(address ?? '').trim();
+  const family = net.isIP(text);
+  if (family === 4) {
+    const bytes = parseIPv4Bytes(text);
+    return Boolean(bytes) && inCidr(bytesToBigInt(bytes), FAKEIP_V4_CIDR, 4);
+  }
+  if (family === 6) {
+    const bytes = parseIPv6Bytes(text);
+    return Boolean(bytes) && inCidr(bytesToBigInt(bytes), FAKEIP_V6_CIDR, 6);
+  }
+  return false;
+}
+
+/** 校验一组 DNS 记录：只允许全部公网，或显式允许时全部为 TUN fake-IP。 */
+export function validateResolvedRecords(records, { hostname = '目标域名', allowFakeIp = false } = {}) {
+  const list = (Array.isArray(records) ? records : [records])
+    .filter((item) => item && typeof item.address === 'string' && item.address.trim() !== '')
+    .map((item) => ({
+      address: item.address.trim(),
+      family: Number(item.family) || net.isIP(item.address.trim()),
+    }));
+  if (list.length === 0) {
+    throw new AppError('DNS_LOOKUP_FAILED', `域名解析结果为空：${hostname}`);
+  }
+  let fakeCount = 0;
+  for (const record of list) {
+    if (net.isIP(record.address) === 0) {
+      throw new AppError('DNS_LOOKUP_FAILED', `域名解析结果不是合法 IP：${hostname}`);
+    }
+    const verdict = classifyAddress(record.address);
+    if (verdict.public) continue;
+    if (allowFakeIp && isFakeIpAddress(record.address)) {
+      fakeCount += 1;
+      continue;
+    }
+    throw new AppError('BLOCKED_ADDRESS', `拒绝访问：${hostname} 解析到非公网地址 ${record.address}（${verdict.reason}）`);
+  }
+  if (fakeCount > 0 && fakeCount !== list.length) {
+    throw new AppError('BLOCKED_ADDRESS', `拒绝访问：${hostname} 解析结果混合了 fake-IP 与真实地址`);
+  }
+  return { list, fakeIp: fakeCount > 0 };
+}
+
 export function isPublicAddress(address) {
   return classifyAddress(address).public;
 }
@@ -251,6 +299,7 @@ export async function resolvePublicTarget(rawUrl, {
   signal = undefined,
   timeoutMs = 6000,
   maxUrlLength = 4096,
+  allowFakeIp = false,
 } = {}) {
   const url = rawUrl instanceof URL ? rawUrl : validateHttpUrl(rawUrl, { maxUrlLength });
   const hostname = bareHostname(url);
@@ -260,7 +309,10 @@ export async function resolvePublicTarget(rawUrl, {
     if (!result.public) {
       throw new AppError('BLOCKED_ADDRESS', `拒绝访问非公网地址：${hostname}（${result.reason}）`);
     }
-    return { url, hostname, address: hostname, family: literalFamily, all: [{ address: hostname, family: literalFamily }] };
+    return {
+      url, hostname, address: hostname, family: literalFamily,
+      all: [{ address: hostname, family: literalFamily }], fakeIp: false,
+    };
   }
 
   let records;
@@ -279,27 +331,10 @@ export async function resolvePublicTarget(rawUrl, {
     if (error instanceof AppError) throw error;
     throw new AppError('DNS_LOOKUP_FAILED', `域名解析失败：${hostname}（${error?.code ?? error?.message ?? 'unknown'}）`);
   }
-  const list = (Array.isArray(records) ? records : [records])
-    .filter((item) => item && typeof item.address === 'string' && item.address.trim() !== '')
-    .map((item) => ({
-      address: item.address.trim(),
-      family: Number(item.family) || net.isIP(item.address.trim()),
-    }));
-  if (list.length === 0) {
-    throw new AppError('DNS_LOOKUP_FAILED', `域名解析结果为空：${hostname}`);
-  }
-  for (const record of list) {
-    if (net.isIP(record.address) === 0) {
-      throw new AppError('DNS_LOOKUP_FAILED', `域名解析结果不是合法 IP：${hostname}`);
-    }
-    const verdict = classifyAddress(record.address);
-    if (!verdict.public) {
-      throw new AppError('BLOCKED_ADDRESS', `拒绝访问：${hostname} 解析到非公网地址 ${record.address}（${verdict.reason}）`);
-    }
-  }
+  const { list, fakeIp } = validateResolvedRecords(records, { hostname, allowFakeIp });
   // 优先使用 IPv4，保证选择确定且避免不必要的 IPv6 兼容问题
   const chosen = list.find((item) => item.family === 4) ?? list[0];
-  return { url, hostname, address: chosen.address, family: chosen.family, all: list };
+  return { url, hostname, address: chosen.address, family: chosen.family, all: list, fakeIp };
 }
 
 /** 兼容旧导出：校验 URL 并解析 DNS，拒绝内网/本机；返回 URL 对象。 */

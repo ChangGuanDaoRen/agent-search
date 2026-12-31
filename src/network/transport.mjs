@@ -4,9 +4,8 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import { AppError, isAbortError } from '../errors.mjs';
-import {
-  bareHostname, resolvePublicTarget, validateHttpUrl,
-} from './policy.mjs';
+import { bareHostname, validateHttpUrl } from './policy.mjs';
+import { resolveTargetForConfig } from './resolve.mjs';
 import {
   assertAllowedContentType, headerValue, readResponseBody,
 } from './body.mjs';
@@ -107,7 +106,7 @@ function normalizePinnedTarget(resolved) {
  */
 export function createTransport({
   config,
-  resolveTarget = (url, options) => resolvePublicTarget(url, options),
+  resolveTarget = null,
   limiter = createLimiter({
     maxTotal: config.maxConcurrentRequests,
     maxPerKey: config.maxProviderConcurrent,
@@ -115,6 +114,8 @@ export function createTransport({
   }),
 } = {}) {
   if (!config) throw new Error('createTransport 需要 config');
+  const resolve = resolveTarget
+    ?? ((url, options) => resolveTargetForConfig(url, options, { config }));
 
   function requestHop(url, pinned, options) {
     const isHttps = url.protocol === 'https:';
@@ -287,7 +288,7 @@ export function createTransport({
         const key = current.toString();
         if (visited.has(key)) throw new AppError('REDIRECT_LOOP', `重定向循环：${current.hostname}`);
         visited.add(key);
-        const resolved = await resolveTarget(current, {
+        const resolved = await resolve(current, {
           signal,
           timeoutMs: config.dnsTimeoutMs,
           maxUrlLength: config.maxUrlLength,

@@ -16,6 +16,7 @@ test('配置：默认值、环境变量覆盖与非法值拒绝', () => {
   assert.equal(def.maxConcurrentRequests, 12);
   assert.equal(def.braveEnabled, false);
   assert.equal(def.braveApiKey, '');
+  assert.equal(def.tunProxyUrl, '');
   assert.deepEqual(def.warnings, []);
 
   const cfg = loadConfig({
@@ -61,6 +62,22 @@ test('配置：默认值、环境变量覆盖与非法值拒绝', () => {
     { SEARCH_DEADLINE_MS: 'abc' },
   ]) {
     assert.throws(() => loadConfig(env), (error) => error instanceof ConfigError, JSON.stringify(env));
+  }
+});
+
+test('配置：SEARCH_TUN_PROXY 只接受无凭据、带端口的回环 HTTP 代理', () => {
+  assert.equal(loadConfig({ SEARCH_TUN_PROXY: ' http://127.0.0.1:17890/ ' }).tunProxyUrl, 'http://127.0.0.1:17890');
+  assert.equal(loadConfig({ SEARCH_TUN_PROXY: 'http://localhost:17890' }).tunProxyUrl, 'http://localhost:17890');
+  assert.equal(loadConfig({ SEARCH_TUN_PROXY: 'http://[::1]:17890' }).tunProxyUrl, 'http://[::1]:17890');
+  for (const value of [
+    'https://127.0.0.1:17890',
+    'http://10.0.0.1:17890',
+    'http://user:pass@127.0.0.1:17890',
+    'http://127.0.0.1:17890/path',
+    'http://127.0.0.1',
+    'not-a-url',
+  ]) {
+    assert.throws(() => loadConfig({ SEARCH_TUN_PROXY: value }), (error) => error instanceof ConfigError, value);
   }
 });
 
