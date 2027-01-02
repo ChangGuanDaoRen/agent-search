@@ -244,6 +244,8 @@ export function createTransport({
           try {
             rawType = assertAllowedContentType(response.headers, allowedTypes, {
               allowMissing: options.allowMissingContentType === true,
+              supportedTypes: options.supportedContentTypes ?? null,
+              hint: options.contentTypeHint ?? '',
             });
           } catch (error) {
             try { response.destroy(); } catch { /* ignore */ }

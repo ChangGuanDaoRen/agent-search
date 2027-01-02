@@ -139,7 +139,7 @@ Provider 支持矩阵：
 
 ### （二）`fetch`
 
-抓取一个公网 URL 的正文。返回兼容旧字段并增加来源信息：
+抓取一个公网 URL 的正文或文本。返回兼容旧字段并增加来源信息：
 
 ```json
 {
@@ -164,9 +164,9 @@ Provider 支持矩阵：
 2. `textHash` 是完整提取文本的 SHA-256 前 16 个十六进制字符，可用于判断两次抓取内容是否一致；`etag`/`lastModified` 来自响应头，用于条件请求。
 3. 命中缓存时额外带 `cached: true`、`cachedAt`（毫秒时间戳）与 `ageSeconds`；缓存不可用时带 `cacheAvailable: false`（仍正常抓取，只是不读写缓存）。
 4. 使用 `offset`/`limit` 分片读取长文时，额外返回 `offset` 与 `limit` 回显；两者与 `chars`、`excerpts[].start/end` 使用同一坐标系（完整提取文本的 UTF-16 下标）。
-5. `parseLimited` 为 `true` 表示 HTML 结构解析触达标签/深度/节点预算，已改用有界线性降级；`text/plain` 与正常未超限页面为 `false`。
+5. `parseLimited` 为 `true` 表示 HTML 结构解析触达标签/深度/节点预算，已改用有界线性降级；`text/plain`、Markdown、JSON 与正常未超限页面为 `false`。
 6. `publishedAt` 只从页面中明确且合法的 `meta`/`time datetime` 识别，识别不到就是 `null`，不猜测。
-7. 支持 `text/html`、`application/xhtml+xml`、`text/plain`；其他内容类型（如 PDF、图片、JSON）明确报 `UNSUPPORTED_CONTENT_TYPE`。
+7. 支持 `text/html`、`application/xhtml+xml`、`text/plain`、`text/markdown`、`text/x-markdown`、`application/json` 与 `application/*+json`；JSON 与 Markdown 按解码后的原样文本返回，只做换行归一与空文本判断，不解析 JSON、不重新排版；PDF、图片等二进制类型明确报 `UNSUPPORTED_CONTENT_TYPE`，错误消息带支持类型提示。
 8. 不执行页面脚本、不处理登录态；正文提取是零依赖启发式（优先 `article`/`main`/常见正文容器，剔除脚本、样式、导航、页脚、广告与评论区），不保证所有页面都能提取成功；空页面返回 `empty: true`。
 
 参数：
@@ -326,7 +326,7 @@ npm test        # 离线测试，不访问真实公网
 | `REQUEST_TIMEOUT` / `RESPONSE_IDLE_TIMEOUT` | 请求总超时或响应空闲超时 | 调整 `SEARCH_TIMEOUT_MS` / `SEARCH_IDLE_TIMEOUT_MS` |
 | `RESPONSE_TOO_LARGE` | 响应解压后超过字节上限 | 页面过大，无法安全读取 |
 | `RESPONSE_WIRE_TOO_LARGE` | 原始网络字节（解压前）超过上限 | 压缩输入或未压缩响应过大 |
-| `UNSUPPORTED_CONTENT_TYPE` | 非 HTML/文本页面（如 PDF） | 本服务不解析该类型 |
+| `UNSUPPORTED_CONTENT_TYPE` | 不支持的页面类型（如 PDF、图片） | 本服务只读取 HTML、纯文本、Markdown、JSON 与 JSON 后缀文本 |
 | `UNSUPPORTED_ENCODING` | 不支持的压缩编码（如 zstd） | 无法安全解码 |
 | `TLS_ERROR` | 证书校验失败 | 不会关闭校验，需站点证书有效 |
 | `QUEUE_OVERLOADED` | 并发排队已满 | 降低调用频率或调大 `SEARCH_MAX_QUEUE` |

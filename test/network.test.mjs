@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { createLimiter, createTransport } from '../src/network/transport.mjs';
-import { readResponseBody } from '../src/network/body.mjs';
+import { assertAllowedContentType, readResponseBody } from '../src/network/body.mjs';
 import { AppError } from '../src/errors.mjs';
 import {
   testConfig, startHttpServer, startHttpsServer, localTransport, waitFor,
@@ -414,6 +414,33 @@ test('HTTPS：自签名证书校验失败报 TLS_ERROR，不关闭证书验证',
     () => transport.request(`https://public.invalid:${server.port}/`, { timeoutMs: 3000 }),
     (error) => error.code === 'TLS_ERROR',
   );
+});
+
+test('内容类型白名单：数组精确匹配保持原语义，匹配函数可按后缀放行并返回提示', () => {
+  const githubHeaders = { 'content-type': 'application/vnd.github+json; charset=utf-8' };
+  assert.equal(
+    assertAllowedContentType(githubHeaders, (type) => type === 'application/vnd.github+json'),
+    'application/vnd.github+json; charset=utf-8',
+  );
+  assert.throws(
+    () => assertAllowedContentType(githubHeaders, ['text/html']),
+    (error) => error.code === 'UNSUPPORTED_CONTENT_TYPE' && /application\/vnd\.github\+json/.test(error.message),
+  );
+  assert.throws(
+    () => assertAllowedContentType(
+      { 'content-type': 'application/pdf' },
+      ['text/html'],
+      { supportedTypes: ['text/html', 'application/json'], hint: 'PDF、图片等二进制不支持' },
+    ),
+    (error) => error.code === 'UNSUPPORTED_CONTENT_TYPE'
+      && /支持的类型：text\/html、application\/json/.test(error.message)
+      && /PDF、图片等二进制不支持/.test(error.message),
+  );
+  assert.throws(
+    () => assertAllowedContentType({}, ['text/html']),
+    (error) => error.code === 'UNSUPPORTED_CONTENT_TYPE' && /缺少 Content-Type/.test(error.message),
+  );
+  assert.equal(assertAllowedContentType({}, ['text/html'], { allowMissing: true }), '');
 });
 
 test('readResponseBody：maxBytes 参数非法立即拒绝', async () => {

@@ -196,6 +196,10 @@ test('createApp：search 返回统一结构，fetch 校验与转发；工具注�
   assert.deepEqual(fetchTool.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true });
   assert.match(searchTool.description, /不可信外部数据/);
   assert.match(fetchTool.description, /不可信外部数据/);
+  assert.match(fetchTool.description, /application\/json/);
+  assert.match(fetchTool.description, /text\/markdown/);
+  assert.match(fetchTool.description, /application\/\*\+json/);
+  assert.match(fetchTool.description, /不支持 PDF、图片等二进制/);
   assert.deepEqual(searchTool.inputSchema.properties.provider.enum, ['bing', 'ddg', 'ddg-lite', 'brave']);
 
   const search = await app.callTool('search', { query: ' q ', count: 2, freshness: 'day' });

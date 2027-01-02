@@ -104,6 +104,35 @@ test('缓存：第二次 fetch 命中本地库，不再发请求并带 cached/ag
   assert.equal(stats.bytes > 0, true);
 });
 
+test('缓存：JSON文本响应可写入并命中缓存', async (t) => {
+  const tmp = tempDb();
+  const { config, cache } = useCache(t, tmp);
+  let calls = 0;
+  const transport = {
+    async request(url) {
+      calls += 1;
+      return {
+        statusCode: 200,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+        contentType: 'application/json; charset=utf-8',
+        body: Buffer.from('{"ok":true}', 'utf8'),
+        finalUrl: String(url),
+      };
+    },
+  };
+  const url = 'https://example.com/data.json';
+  const first = await fetchPage(url, { transport, config, cache });
+  assert.equal(first.contentType, 'application/json');
+  assert.equal(first.text, '{"ok":true}');
+  assert.equal(first.cached, undefined);
+
+  const second = await fetchPage(url, { transport, config, cache });
+  assert.equal(calls, 1, 'JSON 缓存命中不得再发请求');
+  assert.equal(second.cached, true);
+  assert.equal(second.textHash, first.textHash);
+  assert.equal(second.text, first.text);
+});
+
 test('缓存：过期后用 If-None-Match 条件请求，304 只续期并返回旧正文', async (t) => {
   const tmp = tempDb();
   const { config, cache } = useCache(t, tmp);

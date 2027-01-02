@@ -9,7 +9,21 @@ import {
 } from './html.mjs';
 
 const HTML_TYPES = ['text/html', 'application/xhtml+xml'];
-const FETCH_TYPES = [...HTML_TYPES, 'text/plain'];
+const TEXT_TYPES = ['text/plain', 'text/markdown', 'text/x-markdown'];
+const JSON_CONTENT_TYPE = 'application/json';
+const JSON_SUFFIX_TYPE_RE = /^application\/[a-z0-9!#$&^_.+-]+\+json$/;
+const FETCH_TYPES = [...HTML_TYPES, ...TEXT_TYPES, JSON_CONTENT_TYPE];
+const FETCH_CONTENT_TYPE_LABELS = [...FETCH_TYPES, 'application/*+json'];
+const FETCH_CONTENT_TYPE_HINT = 'PDF、图片等二进制不支持';
+
+export function isFetchContentType(type) {
+  const normalized = parseContentType(type).type;
+  return FETCH_TYPES.includes(normalized) || JSON_SUFFIX_TYPE_RE.test(normalized);
+}
+
+function isTextFetchType(type) {
+  return TEXT_TYPES.includes(type) || type === JSON_CONTENT_TYPE || JSON_SUFFIX_TYPE_RE.test(type);
+}
 
 export const DEFAULT_HTML_PARSE_LIMITS = Object.freeze({
   maxTags: 30000,
@@ -513,10 +527,12 @@ export async function fetchPage(rawUrl, {
     response = await transport.request(inputUrl, {
       maxBytes: config.maxResponseBytes,
       maxWireBytes: config.maxWireBytes,
-      allowedContentTypes: FETCH_TYPES,
+      allowedContentTypes: isFetchContentType,
       allowMissingContentType: true,
+      supportedContentTypes: FETCH_CONTENT_TYPE_LABELS,
+      contentTypeHint: FETCH_CONTENT_TYPE_HINT,
       headers: {
-        accept: 'text/html,application/xhtml+xml;q=0.9,text/plain;q=0.8',
+        accept: 'text/html,application/xhtml+xml;q=0.9,text/plain;q=0.8,application/json;q=0.8,text/markdown;q=0.8,text/x-markdown;q=0.7',
         ...conditionalHeaders,
       },
       limiterKey: 'fetch',
@@ -541,7 +557,7 @@ export async function fetchPage(rawUrl, {
   let publishedAt = null;
   let empty = false;
   let parseLimited = false;
-  if (type === 'text/plain') {
+  if (isTextFetchType(type)) {
     text = decoded.replace(/\r\n?/g, '\n').trim();
     empty = text === '';
   } else {

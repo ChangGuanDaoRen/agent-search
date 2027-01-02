@@ -2,7 +2,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { decodeHtmlEntities, truncateByCodePoints, stripTags } from '../src/content/html.mjs';
-import { extractReadable, fetchPage, parseHtmlTree, DEFAULT_HTML_PARSE_LIMITS } from '../src/content/extract.mjs';
+import {
+  extractReadable, fetchPage, parseHtmlTree, DEFAULT_HTML_PARSE_LIMITS, isFetchContentType,
+} from '../src/content/extract.mjs';
 import { decodeBuffer } from '../src/network/body.mjs';
 import { fixture, testConfig, startHttpServer, localTransport } from '../scripts/test-helpers.mjs';
 import { DEFAULTS } from '../src/config.mjs';
@@ -147,6 +149,138 @@ test('fetchPage：真实本地 HTTP 重定向、text/plain、空页面与非 HTM
     () => fetchPage(`${base}/pdf`, { transport, config }),
     (error) => error.code === 'UNSUPPORTED_CONTENT_TYPE',
   );
+});
+
+test('fetchPage：支持JSON、application/*+json与Markdown文本类型，并传递Accept', async (t) => {
+  const accepts = [];
+  const service = await startHttpServer((req, res) => {
+    accepts.push(String(req.headers.accept ?? ''));
+    if (req.url === '/json') {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end('{\r\n  "name": "agent-search",\r\n  "count": 2\r\n}');
+      return;
+    }
+    if (req.url === '/github-json') {
+      res.writeHead(200, { 'content-type': 'application/vnd.github+json' });
+      res.end('{"stargazers_count": 3, "private": false}');
+      return;
+    }
+    if (req.url === '/problem-json') {
+      res.writeHead(200, { 'content-type': 'application/problem+json' });
+      res.end('{"title": "链路失败"}');
+      return;
+    }
+    if (req.url === '/markdown') {
+      res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' });
+      res.end('# 标题\r\n\r\n第一段\n');
+      return;
+    }
+    if (req.url === '/x-markdown') {
+      res.writeHead(200, { 'content-type': 'text/x-markdown' });
+      res.end('## 二级标题');
+      return;
+    }
+    if (req.url === '/invalid-json') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('not { json');
+      return;
+    }
+    if (req.url === '/empty-json') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(' \r\n ');
+      return;
+    }
+    if (req.url === '/pdf') {
+      res.writeHead(200, { 'content-type': 'application/pdf' });
+      res.end('%PDF');
+      return;
+    }
+    if (req.url === '/image') {
+      res.writeHead(200, { 'content-type': 'image/png' });
+      res.end('png');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  t.after(() => service.close());
+  const config = testConfig();
+  const transport = localTransport(config);
+  const base = `http://public.invalid:${service.port}`;
+
+  const json = await fetchPage(`${base}/json`, { transport, config });
+  assert.equal(json.contentType, 'application/json');
+  assert.equal(json.text, '{\n  "name": "agent-search",\n  "count": 2\n}');
+  assert.equal(json.title, '');
+  assert.equal(json.publishedAt, null);
+  assert.equal(json.parseLimited, false);
+  assert.equal(json.empty, false);
+  assert.equal(json.chars, [...json.text].length);
+  assert.match(accepts[0], /application\/json/);
+  assert.match(accepts[0], /text\/markdown/);
+
+  const github = await fetchPage(`${base}/github-json`, { transport, config });
+  assert.equal(github.contentType, 'application/vnd.github+json');
+  assert.equal(github.text, '{"stargazers_count": 3, "private": false}');
+  assert.equal(github.empty, false);
+
+  const problem = await fetchPage(`${base}/problem-json`, { transport, config });
+  assert.equal(problem.contentType, 'application/problem+json');
+  assert.equal(problem.text, '{"title": "链路失败"}');
+
+  const markdown = await fetchPage(`${base}/markdown`, { transport, config });
+  assert.equal(markdown.contentType, 'text/markdown');
+  assert.equal(markdown.text, '# 标题\n\n第一段');
+  assert.equal(markdown.title, '');
+  assert.equal(markdown.parseLimited, false);
+
+  const xMarkdown = await fetchPage(`${base}/x-markdown`, { transport, config });
+  assert.equal(xMarkdown.contentType, 'text/x-markdown');
+  assert.equal(xMarkdown.text, '## 二级标题');
+
+  const invalidJson = await fetchPage(`${base}/invalid-json`, { transport, config });
+  assert.equal(invalidJson.text, 'not { json');
+  assert.equal(invalidJson.empty, false);
+
+  const emptyJson = await fetchPage(`${base}/empty-json`, { transport, config });
+  assert.equal(emptyJson.text, '');
+  assert.equal(emptyJson.empty, true);
+  assert.equal(emptyJson.chars, 0);
+
+  const windowed = await fetchPage(`${base}/json`, { transport, config, offset: 2, limit: 10 });
+  assert.equal(windowed.chars, json.chars);
+  assert.equal(windowed.text, json.text.slice(2, 12));
+  assert.equal(windowed.offset, 2);
+  assert.equal(windowed.limit, 10);
+  assert.equal(windowed.truncated, true);
+
+  await assert.rejects(
+    () => fetchPage(`${base}/pdf`, { transport, config }),
+    (error) => error.code === 'UNSUPPORTED_CONTENT_TYPE'
+      && /支持的类型：.*application\/json/.test(error.message)
+      && /application\/\*\+json/.test(error.message)
+      && /PDF、图片等二进制不支持/.test(error.message),
+  );
+  await assert.rejects(
+    () => fetchPage(`${base}/image`, { transport, config }),
+    (error) => error.code === 'UNSUPPORTED_CONTENT_TYPE',
+  );
+});
+
+test('isFetchContentType：仅接受明确文本类型与合法的+json后缀', () => {
+  assert.equal(isFetchContentType('text/html'), true);
+  assert.equal(isFetchContentType('application/xhtml+xml'), true);
+  assert.equal(isFetchContentType('text/plain'), true);
+  assert.equal(isFetchContentType('text/markdown'), true);
+  assert.equal(isFetchContentType('text/x-markdown'), true);
+  assert.equal(isFetchContentType('application/json; charset=utf-8'), true);
+  assert.equal(isFetchContentType('application/vnd.github+json'), true);
+  assert.equal(isFetchContentType('application/problem+json'), true);
+  assert.equal(isFetchContentType('application/pdf'), false);
+  assert.equal(isFetchContentType('image/png'), false);
+  assert.equal(isFetchContentType('application/octet-stream'), false);
+  assert.equal(isFetchContentType('application/+json'), false);
+  assert.equal(isFetchContentType('application/foo+json/extra'), false);
 });
 
 test('HTML 解析预算：大量嵌套 div 在深度上限处停止，extractReadable 走确定性线性降级', () => {

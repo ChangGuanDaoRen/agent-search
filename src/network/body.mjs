@@ -21,15 +21,21 @@ export function parseContentType(raw) {
   return { type: typePart.trim().toLowerCase(), charset, raw: text };
 }
 
-export function assertAllowedContentType(headers, allowed, { allowMissing = false } = {}) {
+export function assertAllowedContentType(headers, allowed, { allowMissing = false, supportedTypes = null, hint = '' } = {}) {
   const raw = headerValue(headers, 'content-type');
   if (raw.trim() === '') {
     if (allowMissing) return '';
     throw new AppError('UNSUPPORTED_CONTENT_TYPE', '响应缺少 Content-Type，拒绝读取');
   }
   const { type } = parseContentType(raw);
-  if (!allowed.includes(type)) {
-    throw new AppError('UNSUPPORTED_CONTENT_TYPE', `不支持的 Content-Type：${type || '(空)'}`);
+  const allowedByList = Array.isArray(allowed) && allowed.includes(type);
+  const allowedByMatcher = typeof allowed === 'function' && allowed(type) === true;
+  if (!allowedByList && !allowedByMatcher) {
+    const supportHint = Array.isArray(supportedTypes) && supportedTypes.length > 0
+      ? `；支持的类型：${supportedTypes.join('、')}`
+      : '';
+    const extraHint = hint ? `；${hint}` : '';
+    throw new AppError('UNSUPPORTED_CONTENT_TYPE', `不支持的 Content-Type：${type || '(空)'}${supportHint}${extraHint}`);
   }
   return raw;
 }
